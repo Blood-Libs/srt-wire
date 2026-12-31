@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation binary wire codec for Haivision SRT (Secure Reliable
+/// Transport v1.5) and UDTv4 (`draft-gg-udt-03`, `draft-sharabayko-srt-01`):
+/// 16-byte Data & Control headers, all 10 Control packet types (Handshake v4/v5,
+/// KeepAlive, Light/Small/Full ACK, NAK compressed loss lists, CongestionWarning,
+/// Shutdown, ACKACK, DropReq, PeerError, and 0x7FFF UserDefined SRT extensions),
+/// zero-allocation streaming iterators (`HandshakeExtIter`, `NakLossIter`,
+/// `WordSwappedStrView`), AES Key Material (`KMREQ`/`KMRSP`), 32-bit word-swapped
+/// Stream IDs (`SID`), and canonical zero-alloc (`SliceSrtWriter`) & growable
+/// (`SrtWriter`) encoders.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "srt_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

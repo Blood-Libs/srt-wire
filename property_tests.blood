@@ -1,0 +1,478 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `parse_packet`,
+/// `HandshakeExtIter`, `NakLossIter`, `WordSwappedStrView`, and `SliceSrtWriter`,
+/// plus `std.Tape` round-trip property suites and zero-trap arbitrary-byte fuzzing.
+namespace srt_wire
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_inspect_packet(buf: [u8], is_ipv6: bool) -> u64 fails { SrtError } {
+    let pkt: PacketView = parse_packet_with_ip_mode(buf, is_ipv6)?
+    let acc: u64 = 0u64
+    match pkt {
+        .Data(d) => {
+            acc = d.seq_number.to_u64()
+                + d.position.to_wire_bits().to_u64()
+                + (if d.order_flag { 1u64 } else { 0u64 })
+                + d.key_flag.to_wire_bits().to_u64()
+                + (if d.retransmitted_flag { 1u64 } else { 0u64 })
+                + d.message_number.to_u64()
+                + d.timestamp.to_u64()
+                + d.dest_socket_id.to_u64()
+            let aad: [u8; 16] = d.aad()
+            acc = acc + aad[4u64].to_u64()
+            let i: u64 = 0u64
+            while i < d.payload.len() {
+                acc = acc + d.payload[i].to_u64()
+                i += 1u64
+            }
+        }
+        .Control(c) => {
+            acc = c.control_type.to_u64() + c.subtype.to_u64()
+                + c.timestamp.to_u64() + c.dest_socket_id.to_u64()
+            match c.body {
+                .Handshake(hs) => {
+                    acc = acc + hs.version.to_u32().to_u64()
+                        + hs.initial_seq.to_u64()
+                        + hs.max_packet_size.to_u64()
+                        + hs.max_flow_window_size.to_u64()
+                        + hs.socket_id.to_u64()
+                        + hs.syn_cookie.to_u64()
+                    let it: HandshakeExtIter = hs.extensions()
+                    let tmp: [u8; 64] = [0u8; 64]
+                    loop {
+                        let .Some(ext) = it.next()? else { break }
+                        match ext {
+                            .HsReq(h) | .HsRsp(h) => {
+                                acc = acc + h.version.to_u32().to_u64()
+                                    + h.flags.bits.to_u64()
+                                    + h.recv_tsbpd_delay.to_u64()
+                                    + h.send_tsbpd_delay.to_u64()
+                            }
+                            .KmReq(km) | .KmRsp(km) => {
+                                acc = acc + km.sign.to_u64() + km.kk.to_u64()
+                                    + km.ke_ki.to_u64() + km.salt.len() + km.wrapped_key.len()
+                                let si: u64 = 0u64
+                                while si < km.salt.len() {
+                                    acc = acc + km.salt[si].to_u64()
+                                    si += 1u64
+                                }
+                                let wi: u64 = 0u64
+                                while wi < km.wrapped_key.len() {
+                                    acc = acc + km.wrapped_key[wi].to_u64()
+                                    wi += 1u64
+                                }
+                            }
+                            .Sid(s) | .Congestion(s) | .Filter(s) => {
+                                if s.len() <= 64u64 {
+                                    let n: u64 = s.decode_into(mut tmp)?
+                                    let j: u64 = 0u64
+                                    while j < n {
+                                        acc = acc + tmp[j].to_u64()
+                                        j += 1u64
+                                    }
+                                } else {
+                                    let j: u64 = 0u64
+                                    while j < s.len() {
+                                        acc = acc + s.byte_at(j).to_u64()
+                                        j += 1u64
+                                    }
+                                }
+                            }
+                            .Group(g) => {
+                                acc = acc + g.group_type.to_u64() + g.flags.to_u64() + g.weight.to_u64()
+                            }
+                            .Reject => { acc = acc + 1u64 }
+                            .Unknown { ext_type, raw } => {
+                                acc = acc + ext_type.to_u64() + raw.len()
+                            }
+                        }
+                    }
+                }
+                .Ack(a) => {
+                    acc = acc + a.ack_number.to_u64() + a.last_ack_seq.to_u64()
+                        + a.rtt.to_u32().to_u64() + a.rtt_var.to_u32().to_u64()
+                        + a.available_buffer.to_u64()
+                }
+                .Nak(nak) => {
+                    let nit: NakLossIter = nak.entries()
+                    loop {
+                        let .Some(e) = nit.next() else { break }
+                        match e {
+                            .Single { seq } => { acc = acc + seq.to_u64() }
+                            .Range { start, end } => { acc = acc + start.to_u64() + end.to_u64() }
+                        }
+                    }
+                }
+                .AckAck { ack_number } => { acc = acc + ack_number.to_u64() }
+                .DropReq(dr) => {
+                    acc = acc + dr.msg_id.to_u64() + dr.first_seq.to_u64() + dr.last_seq.to_u64()
+                }
+                .PeerError { error_code } => { acc = acc + error_code.to_u64() }
+                .KeepAlive | .CongestionWarning | .Shutdown => { acc = acc + 1u64 }
+                .UserDefined(_) => { acc = acc + 2u64 }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_slice_writer_roundtrip() -> u64 fails { SrtError } {
+    let buf: [u8; 256] = [0u8; 256]
+    let sw: SliceSrtWriter = SliceSrtWriter.new()
+    let total: u64 = 0u64
+
+    // 1. Data packet
+    let payload: [u8; 16] = [0x47u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+                             0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8]
+    sw.write_data_packet(mut buf, DataHeader {
+        seq_number: 100_001u32,
+        position: .Single,
+        order_flag: true,
+        key_flag: .Even,
+        retransmitted_flag: true,
+        message_number: 42u32,
+        timestamp: 999_000u32,
+        dest_socket_id: 0xABCD_1234u32,
+    }, payload)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    // 2. HSv5 Conclusion with HSREQ + KMREQ + SID + Congestion
+    sw.reset()
+    let salt: [u8; 16] = [0x5Au8; 16]
+    let wrap: [u8; 24] = [0xA5u8; 24]
+    sw.begin_handshake_v5(
+        mut buf, 12_345u32, 0u32, .Aes128, 500_000u32, 1456u32, 8192u32,
+        .Conclusion, 0x1111_2222u32, 0x3333_4444u32, PeerIp.v4(127u8, 0u8, 0u8, 1u8),
+    )?
+    sw.write_ext_hs(mut buf, false, SrtHandshakeExt {
+        version: SrtVersion.v1_5_4(),
+        flags: SrtFlags.from_bits(SRT_FLAG_LIVE_DEFAULT),
+        recv_tsbpd_delay: 120u16,
+        send_tsbpd_delay: 120u16,
+    })?
+    sw.write_ext_km(mut buf, false, .KeyingMaterial, KM_KK_EVEN, 0u32, .AesCtr, .None, salt, wrap)?
+    sw.write_ext_sid(mut buf, "#!::r=live/cam1,m=publish")?
+    sw.write_ext_congestion(mut buf, "live")?
+    sw.end_handshake_v5(mut buf)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    // 3. Full ACK + Light ACK
+    sw.reset()
+    sw.write_full_ack(mut buf, 20_000u32, 0x5555u32, 9u32, 100_010u32, 14_000i32, 900i32, 4096u32, 1200u32, 8000u32, 1_500_000u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    sw.reset()
+    sw.write_light_ack(mut buf, 20_500u32, 0x5555u32, 100_015u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    // 4. NAK with singles + ranges
+    sw.reset()
+    let losses: [NakEntry; 3] = [
+        .Single { seq: 100_002u32 },
+        .Range { start: 100_005u32, end: 100_009u32 },
+        .Range { start: SEQ_NUMBER_MAX - 1u32, end: 2u32 },
+    ]
+    sw.write_nak(mut buf, 21_000u32, 0x5555u32, losses)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    // 5. ACKACK, DropReq, KeepAlive, Shutdown, PeerError
+    sw.reset()
+    sw.write_ackack(mut buf, 22_000u32, 0x5555u32, 9u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    sw.reset()
+    sw.write_drop_req(mut buf, 23_000u32, 0x5555u32, 42u32, 100_002u32, 100_004u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    sw.reset()
+    sw.write_keepalive(mut buf, 24_000u32, 0x5555u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    sw.reset()
+    sw.write_shutdown(mut buf, 25_000u32, 0x5555u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    sw.reset()
+    sw.write_peer_error(mut buf, 26_000u32, 0x5555u32, 4000u32)?
+    total = total + zero_alloc_inspect_packet(buf[0u64..sw.written_len()], false)?
+
+    total
+}
+
+test "budget_zero_alloc_full_parse_and_slice_writer" {
+    let score: u64 = zero_alloc_slice_writer_roundtrip()?
+    assert score > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_ascii(mut t: std.Tape, min_len: u64, max_len: u64) -> Vec<u8> {
+    let n: u64 = min_len + t.pick(max_len - min_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((33u64 + t.pick(90u64)).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_data_packet_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let keys: [KeyFlag; 3] = [.Unencrypted, .Even, .Odd]
+    for _ in 0u64..20u64 {
+        let plen: u64 = t.pick(129u64)
+        let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+        let i: u64 = 0u64
+        while i < plen {
+            payload.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let hdr: DataHeader = DataHeader {
+            seq_number: t.pick(0x8000_0000u64).to_u32(),
+            position: PacketPosition.from_wire_bits(t.pick(4u64).to_u8()),
+            order_flag: t.pick(2u64) == 1u64,
+            key_flag: keys[t.pick(3u64)],
+            retransmitted_flag: t.pick(2u64) == 1u64,
+            message_number: t.pick(0x0400_0000u64).to_u32(),
+            timestamp: t.pick(0x1_0000_0000u64).to_u32(),
+            dest_socket_id: t.pick(0x1_0000_0000u64).to_u32(),
+        }
+
+        let w: SrtWriter = SrtWriter.new()
+        w.write_data_packet(hdr, payload.view_of())?
+        let raw: Vec<u8> = w.finish()?
+
+        let sbuf: [u8; 256] = [0u8; 256]
+        let sw: SliceSrtWriter = SliceSrtWriter.new()
+        sw.write_data_packet(mut sbuf, hdr, payload.view_of())?
+        assert slice_eq(raw.view_of(), sbuf[0u64..sw.written_len()])
+
+        match parse_packet(raw.view_of())? {
+            .Data(d) => {
+                assert d.header() == hdr
+                assert slice_eq(d.payload, payload.view_of())
+            }
+            .Control(_) => assert false,
+        }
+    }
+}
+
+test "prop_handshake_v5_and_extensions_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ksizes: [KeySize; 4] = [.Unspecified, .Aes128, .Aes192, .Aes256]
+    let klens: [u64; 3] = [16u64, 24u64, 32u64]
+    for _ in 0u64..12u64 {
+        let is_v6: bool = t.pick(2u64) == 1u64
+        let ip: PeerIp = if is_v6 {
+            let octs: [u8; 16] = [0u8; 16]
+            let bi: u64 = 0u64
+            while bi < 16u64 {
+                octs[bi] = t.pick(256u64).to_u8()
+                bi += 1u64
+            }
+            PeerIp.v6(octs)
+        } else {
+            PeerIp.v4(
+                t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+                t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+            )
+        }
+
+        let ksize: KeySize = ksizes[t.pick(4u64)]
+        let ts: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        let dst: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        let isn: u32 = t.pick(0x8000_0000u64).to_u32()
+        let sid_bytes: Vec<u8> = draw_ascii(mut t, 1u64, 36u64)
+        let is_rsp: bool = t.pick(2u64) == 1u64
+        let use_gcm: bool = t.pick(2u64) == 1u64
+        let kk: u8 = (1u64 + t.pick(3u64)).to_u8()
+        let key_len: u64 = klens[t.pick(3u64)]
+        let num_keys: u64 = (kk & 1u8).to_u64() + ((kk >> 1u8) & 1u8).to_u64()
+        let salt: [u8; 16] = [0u8; 16]
+        let si: u64 = 0u64
+        while si < 16u64 {
+            salt[si] = t.pick(256u64).to_u8()
+            si += 1u64
+        }
+        let wrap_len: u64 = num_keys * key_len + 8u64
+        let wrap: Vec<u8> = Vec.with_capacity<u8>(wrap_len)
+        let wi: u64 = 0u64
+        while wi < wrap_len {
+            wrap.push(t.pick(256u64).to_u8())
+            wi += 1u64
+        }
+
+        let hs_ext: SrtHandshakeExt = SrtHandshakeExt {
+            version: SrtVersion.new(1u8, 5u8, t.pick(6u64).to_u8()),
+            flags: SrtFlags.from_bits(t.pick(512u64).to_u32()),
+            recv_tsbpd_delay: t.pick(4000u64).to_u16(),
+            send_tsbpd_delay: t.pick(4000u64).to_u16(),
+        }
+
+        let w: SrtWriter = SrtWriter.new()
+        w.begin_handshake_v5(
+            ts, dst, ksize, isn, 1500u32, 8192u32,
+            .Conclusion, 0x1234u32, 0x5678u32, ip,
+        )?
+        w.write_ext_hs(is_rsp, hs_ext)?
+        w.write_ext_km(
+            is_rsp, .KeyingMaterial, kk, t.pick(100u64).to_u32(),
+            if use_gcm { .AesGcm } else { .AesCtr },
+            if use_gcm { .AesGcm } else { .None },
+            salt, wrap.view_of(),
+        )?
+        w.write_ext_sid(sid_bytes.view_of())?
+        w.end_handshake_v5()?
+        let raw: Vec<u8> = w.finish()?
+
+        match parse_packet_with_ip_mode(raw.view_of(), is_v6)? {
+            .Control(c) => match c.body {
+                .Handshake(hs) => {
+                    assert hs.key_size() == ksize
+                    assert hs.initial_seq == isn
+                    assert hs.peer_ip == ip
+                    assert hs.has_hs_ext_flag() && hs.has_km_ext_flag() && hs.has_config_ext_flag()
+                    let it: HandshakeExtIter = hs.extensions()
+                    let count: u64 = 0u64
+                    loop {
+                        let .Some(ext) = it.next()? else { break }
+                        match ext {
+                            .HsReq(h) | .HsRsp(h) => assert h == hs_ext,
+                            .KmReq(km) | .KmRsp(km) => {
+                                assert km.kk == kk
+                                assert km.key_len == key_len.to_u16()
+                                assert slice_eq(km.salt, salt)
+                                assert slice_eq(km.wrapped_key, wrap.view_of())
+                            }
+                            .Sid(s) => assert s.eq_bytes(sid_bytes.view_of()),
+                            _ => assert false,
+                        }
+                        count += 1u64
+                    }
+                    assert count == 3u64
+                }
+                _ => assert false,
+            },
+            .Data(_) => assert false,
+        }
+    }
+}
+
+test "prop_nak_and_control_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..15u64 {
+        let base: u32 = t.pick(0x8000_0000u64).to_u32()
+        let entry_n: u64 = 1u64 + t.pick(8u64)
+        let entries: Vec<NakEntry> = Vec.with_capacity<NakEntry>(entry_n)
+        let cur: u32 = base
+        let i: u64 = 0u64
+        while i < entry_n {
+            if t.pick(2u64) == 0u64 {
+                entries.push(.Single { seq: cur })
+                cur = seq_add(cur, (2u64 + t.pick(10u64)).to_u32())
+            } else {
+                let span: u32 = (1u64 + t.pick(50u64)).to_u32()
+                let r_end: u32 = seq_add(cur, span)
+                entries.push(.Range { start: cur, end: r_end })
+                cur = seq_add(r_end, (2u64 + t.pick(10u64)).to_u32())
+            }
+            i += 1u64
+        }
+
+        let w: SrtWriter = SrtWriter.new()
+        w.write_nak(t.pick(0x1_0000_0000u64).to_u32(), t.pick(0x1_0000_0000u64).to_u32(), entries.view_of())?
+        let raw: Vec<u8> = w.finish()?
+
+        match parse_packet(raw.view_of())? {
+            .Control(c) => match c.body {
+                .Nak(nak) => {
+                    assert nak.entry_count == entry_n
+                    let it: NakLossIter = nak.entries()
+                    let idx: u64 = 0u64
+                    while idx < entry_n {
+                        assert it.next() == .Some(entries[idx])
+                        idx += 1u64
+                    }
+                    assert it.next() is .None
+                }
+                _ => assert false,
+            },
+            .Data(_) => assert false,
+        }
+    }
+}
+
+priv fn fuzz_probe_packet(buf: [u8], is_ipv6: bool) -> bool {
+    let _ = zero_alloc_inspect_packet(buf, is_ipv6) catch {
+        SrtError.Truncated { .. }
+        | SrtError.BufferTooSmall { .. }
+        | SrtError.IntegerOverflow
+        | SrtError.InvalidKeyFlag { .. }
+        | SrtError.InvalidControlType { .. }
+        | SrtError.InvalidHandshakeVersion { .. }
+        | SrtError.InvalidSocketType { .. }
+        | SrtError.InvalidShakeType { .. }
+        | SrtError.InvalidLossList
+        | SrtError.ZeroAckNumber
+        | SrtError.InvalidSrtExtensionType { .. }
+        | SrtError.InvalidKeyMaterial
+        | SrtError.InvalidKeyVersion { .. }
+        | SrtError.InvalidKeyPacketType { .. }
+        | SrtError.InvalidKeySign { .. }
+        | SrtError.InvalidCipherType { .. }
+        | SrtError.InvalidAuthType { .. }
+        | SrtError.InvalidStreamEncapsulation { .. }
+        | SrtError.StreamEncapsulationNotSrt
+        | SrtError.InvalidKeyLength { .. }
+        | SrtError.NullCharInString
+        | SrtError.InvalidUtf8
+        | SrtError.InvalidWriterInput
+        | SrtError.HandshakeNotOpen
+        | SrtError.HandshakeAlreadyOpen => return false,
+    }
+    true
+}
+
+test "prop_fuzz_parse_packet_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let probed: u64 = 0u64
+    for _ in 0u64..80u64 {
+        let len: u64 = t.pick(160u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        // Bias half the inputs toward valid control headers to exercise deeper parser branches
+        if len >= 16u64 && t.pick(2u64) == 1u64 {
+            let ct_pick: u64 = t.pick(10u64)
+            let ct: u16 = if ct_pick == 9u64 { CTRL_USER_DEFINED } else { ct_pick.to_u16() }
+            buf[0u64] = (0x80u8 | ((ct >> 8u16) & 0x7Fu16).to_u8())
+            buf[1u64] = (ct & 0xFFu16).to_u8()
+            if ct == CTRL_HANDSHAKE && len >= 64u64 {
+                buf[16u64] = 0u8
+                buf[17u64] = 0u8
+                buf[18u64] = 0u8
+                buf[19u64] = 5u8
+                buf[36u64] = 0xFFu8
+                buf[37u64] = 0xFFu8
+                buf[38u64] = 0xFFu8
+                buf[39u64] = 0xFFu8
+            }
+        }
+        let _ = fuzz_probe_packet(buf.view_of(), false)
+        let _ = fuzz_probe_packet(buf.view_of(), true)
+        probed += 2u64
+    }
+    assert probed == 160u64
+}

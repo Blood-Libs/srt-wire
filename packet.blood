@@ -1,0 +1,290 @@
+/// Haivision SRT v1.5 & UDTv4 common 16-byte packet header, Data Packet zero-copy view
+/// (`DataPacketView`, `PacketPosition`, `KeyFlag`), and top-level packet dispatcher
+/// (`PacketView`, `parse_packet`, `parse_packet_with_ip_mode`).
+namespace srt_wire
+
+/// Minimum byte length of any SRT or UDTv4 packet header.
+pub const SRT_HEADER_LEN: u64 = 16u64
+
+/// Standard IPv4 (20B) + UDP (8B) header overhead added to SRT wire sizes.
+pub const SRT_IPV4_UDP_OVERHEAD: u64 = 28u64
+
+/// Total IPv4 + UDP + SRT fixed header size (44 bytes).
+pub const SRT_TOTAL_HEADER_SIZE: u64 = 44u64
+
+/// 2-bit packet position flag (`PP`, bits 31..30 of Data Packet word 1).
+@derive(Copy, Eq, Show)
+pub enum PacketPosition {
+    /// Middle packet of a multi-packet message (`0b00`).
+    Middle
+    /// Last packet of a multi-packet message (`0b01`).
+    Last
+    /// First packet of a multi-packet message (`0b10`).
+    First
+    /// Single standalone packet carrying a complete message (`0b11`).
+    Single
+}
+
+/// Decodes `PacketPosition` from the 2-bit value `0..=3`.
+@inline(always)
+pub fn PacketPosition.from_wire_bits(bits: u8) -> PacketPosition {
+    match bits & 0x03u8 {
+        0u8 => .Middle,
+        1u8 => .Last,
+        2u8 => .First,
+        _ => .Single,
+    }
+}
+
+/// Returns the 2-bit wire code (`Middle=0, Last=1, First=2, Single=3`).
+@inline(always)
+pub fn PacketPosition.to_wire_bits(p: PacketPosition) -> u8 {
+    match p {
+        .Middle => 0u8,
+        .Last => 1u8,
+        .First => 2u8,
+        .Single => 3u8,
+    }
+}
+
+/// Returns the byte-4 bitmask (`0x00, 0x40, 0x80, 0xC0`), matching `srt-protocol`'s `PacketLocation::bits()`.
+@inline(always)
+pub fn PacketPosition.to_header_mask(p: PacketPosition) -> u8 {
+    p.to_wire_bits() << 6u8
+}
+
+/// 2-bit data packet encryption key flag (`KK`, bits 28..27 of Data Packet word 1).
+@derive(Copy, Eq, Show)
+pub enum KeyFlag {
+    /// Payload is unencrypted (`0b00`).
+    Unencrypted
+    /// Payload is encrypted with the Even key (`0b01`).
+    Even
+    /// Payload is encrypted with the Odd key (`0b10`).
+    Odd
+}
+
+/// Decodes `KeyFlag` from the 2-bit value `0..=3`, rejecting reserved `0b11`.
+@inline(always)
+pub fn KeyFlag.from_wire_bits(bits: u8) -> KeyFlag fails { SrtError } {
+    match bits & 0x03u8 {
+        0u8 => .Unencrypted,
+        1u8 => .Even,
+        2u8 => .Odd,
+        raw => fail .InvalidKeyFlag { raw },
+    }
+}
+
+/// Returns the 2-bit wire code (`Unencrypted=0, Even=1, Odd=2`).
+@inline(always)
+pub fn KeyFlag.to_wire_bits(k: KeyFlag) -> u8 {
+    match k {
+        .Unencrypted => 0u8,
+        .Even => 1u8,
+        .Odd => 2u8,
+    }
+}
+
+/// Returns the byte-4 bitmask (`0x00, 0x08, 0x10`), matching `srt-protocol`'s `DataEncryption as u8`.
+@inline(always)
+pub fn KeyFlag.to_header_mask(k: KeyFlag) -> u8 {
+    k.to_wire_bits() << 3u8
+}
+
+/// Fixed header metadata for an SRT/UDTv4 Data Packet (`F = 0`), grouping flags safely.
+@derive(Copy, Eq, Show)
+pub struct DataHeader {
+    pub seq_number: u32
+    pub position: PacketPosition
+    pub order_flag: bool
+    pub key_flag: KeyFlag
+    pub retransmitted_flag: bool
+    pub message_number: u32
+    pub timestamp: u32
+    pub dest_socket_id: u32
+}
+
+/// Zero-copy parsed view of an SRT/UDTv4 Data Packet (`F = 0`).
+///
+/// Header layout (16 bytes big-endian):
+/// - Word 0: `0` (1b) | `seq_number` (31b)
+/// - Word 1: `PP` (2b) | `O` (1b) | `KK` (2b) | `R` (1b) | `message_number` (26b)
+/// - Word 2: `timestamp` (32b, µs)
+/// - Word 3: `dest_socket_id` (32b)
+/// - Trailing bytes `16..len`: zero-copy `payload` slice.
+@derive(Copy)
+pub struct DataPacketView {
+    pub seq_number: u32
+    pub position: PacketPosition
+    pub order_flag: bool
+    pub key_flag: KeyFlag
+    pub retransmitted_flag: bool
+    pub message_number: u32
+    pub timestamp: u32
+    pub dest_socket_id: u32
+    pub payload: [u8]
+}
+
+/// Parses an SRT/UDTv4 Data Packet (`F = 0`) into a zero-copy `DataPacketView`.
+@inline
+pub fn DataPacketView.parse(buf: [u8]) -> DataPacketView fails { SrtError } {
+    let n: u64 = buf.len()
+    if n < SRT_HEADER_LEN {
+        fail .Truncated { needed: SRT_HEADER_LEN, available: n }
+    }
+    let b0: u8 = buf[0u64]
+    if (b0 & 0x80u8) != 0u8 {
+        fail .InvalidControlType { raw: std.bytes.load_u16_be(buf, 0u64) & 0x7FFFu16 }
+    }
+
+    let seq_number: u32 = std.bytes.load_u32_be(buf, 0u64) & SEQ_NUMBER_MASK
+    let w1: u32 = std.bytes.load_u32_be(buf, 4u64)
+    let b4: u8 = buf[4u64]
+
+    let position: PacketPosition = PacketPosition.from_wire_bits(b4 >> 6u8)
+    let order_flag: bool = (b4 & 0x20u8) != 0u8
+    let key_flag: KeyFlag = KeyFlag.from_wire_bits((b4 >> 3u8) & 0x03u8)?
+    let retransmitted_flag: bool = (b4 & 0x04u8) != 0u8
+    let message_number: u32 = w1 & MSG_NUMBER_MASK
+    let timestamp: u32 = std.bytes.load_u32_be(buf, 8u64)
+    let dest_socket_id: u32 = std.bytes.load_u32_be(buf, 12u64)
+
+    DataPacketView {
+        seq_number,
+        position,
+        order_flag,
+        key_flag,
+        retransmitted_flag,
+        message_number,
+        timestamp,
+        dest_socket_id,
+        payload: buf[SRT_HEADER_LEN..n],
+    }
+}
+
+/// Returns the SRT packet wire length in bytes (`16 + payload.len()`).
+@inline(always)
+pub fn DataPacketView.wire_len(d: DataPacketView) -> u64 {
+    SRT_HEADER_LEN + d.payload.len()
+}
+
+/// Returns the IPv4+UDP+SRT wire size (`44 + payload.len()`).
+@inline(always)
+pub fn DataPacketView.udp_wire_size(d: DataPacketView) -> u64 {
+    SRT_TOTAL_HEADER_SIZE + d.payload.len()
+}
+
+/// Computes the 16-byte AES-GCM Associated Authenticated Data (AAD) header for this Data Packet.
+///
+/// Per Haivision SRT v1.5 AES-GCM specification, the `R` (retransmitted) bit is forced to `0`
+/// because it flips upon retransmission while the ciphertext and authentication tag stay intact.
+pub fn DataPacketView.aad(d: DataPacketView) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let flags_byte: u8 = d.position.to_header_mask()
+        | (if d.order_flag { 0x20u8 } else { 0u8 })
+        | d.key_flag.to_header_mask()
+    let w1: u32 = (d.message_number & MSG_NUMBER_MASK) | (flags_byte.to_u32() << 24u32)
+    store_u32_be(mut out, 0u64, d.seq_number & SEQ_NUMBER_MASK)
+    store_u32_be(mut out, 4u64, w1)
+    store_u32_be(mut out, 8u64, d.timestamp)
+    store_u32_be(mut out, 12u64, d.dest_socket_id)
+    out
+}
+
+/// Returns the `DataHeader` metadata of this Data Packet (for round-trip re-encoding).
+@inline(always)
+pub fn DataPacketView.header(d: DataPacketView) -> DataHeader {
+    DataHeader {
+        seq_number: d.seq_number,
+        position: d.position,
+        order_flag: d.order_flag,
+        key_flag: d.key_flag,
+        retransmitted_flag: d.retransmitted_flag,
+        message_number: d.message_number,
+        timestamp: d.timestamp,
+        dest_socket_id: d.dest_socket_id,
+    }
+}
+
+/// Top-level zero-allocation parsed SRT / UDTv4 packet (`Data` or `Control`).
+pub enum PacketView {
+    Data(DataPacketView)
+    Control(ControlPacketView)
+}
+
+/// Returns `true` if `buf` has at least 1 byte and bit 31 (`F`) is `1` (Control Packet).
+@inline(always)
+pub fn is_control_packet(buf: [u8]) -> bool {
+    buf.len() > 0u64 && (buf[0u64] & 0x80u8) != 0u8
+}
+
+/// Returns `true` if `buf` has at least 1 byte and bit 31 (`F`) is `0` (Data Packet).
+@inline(always)
+pub fn is_data_packet(buf: [u8]) -> bool {
+    buf.len() > 0u64 && (buf[0u64] & 0x80u8) == 0u8
+}
+
+/// Parses an SRT/UDTv4 Data or Control packet assuming IPv4 peer addresses in handshakes.
+@inline
+pub fn parse_packet(buf: [u8]) -> PacketView fails { SrtError } {
+    parse_packet_with_ip_mode(buf, false)?
+}
+
+/// Parses an SRT/UDTv4 Data or Control packet with explicit IPv4 (`false`) or IPv6 (`true`)
+/// decoding for handshake `peer_ip` fields, matching `srt_protocol::Packet::parse`.
+@inline
+pub fn parse_packet_with_ip_mode(buf: [u8], is_ipv6: bool) -> PacketView fails { SrtError } {
+    let n: u64 = buf.len()
+    if n < SRT_HEADER_LEN {
+        fail .Truncated { needed: SRT_HEADER_LEN, available: n }
+    }
+    if (buf[0u64] & 0x80u8) == 0u8 {
+        .Data(DataPacketView.parse(buf)?)
+    } else {
+        .Control(ControlPacketView.parse(buf, is_ipv6)?)
+    }
+}
+
+/// Returns the 32-bit microsecond timestamp from either Data or Control packet.
+@inline(always)
+pub fn PacketView.timestamp(p: PacketView) -> u32 {
+    match p {
+        .Data(d) => d.timestamp,
+        .Control(c) => c.timestamp,
+    }
+}
+
+/// Returns the 32-bit destination socket ID from either Data or Control packet.
+@inline(always)
+pub fn PacketView.dest_socket_id(p: PacketView) -> u32 {
+    match p {
+        .Data(d) => d.dest_socket_id,
+        .Control(c) => c.dest_socket_id,
+    }
+}
+
+@inline(always)
+pub fn PacketView.is_data(p: PacketView) -> bool {
+    p is .Data(_)
+}
+
+@inline(always)
+pub fn PacketView.is_control(p: PacketView) -> bool {
+    p is .Control(_)
+}
+
+@inline(always)
+pub fn PacketView.as_data(p: PacketView) -> Option<DataPacketView> {
+    match p {
+        .Data(d) => .Some(d),
+        .Control(_) => .None,
+    }
+}
+
+@inline(always)
+pub fn PacketView.as_control(p: PacketView) -> Option<ControlPacketView> {
+    match p {
+        .Data(_) => .None,
+        .Control(c) => .Some(c),
+    }
+}

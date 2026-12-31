@@ -1,0 +1,1056 @@
+/// Unit tests covering all 10 SRT / UDTv4 Control packet types, real Wireshark /
+/// Haivision libsrt / FFmpeg captures matching `srt-protocol 0.5.1`, Handshake v4/v5
+/// extensions (`HSREQ`/`HSRSP`/`KMREQ`/`KMRSP`/`SID`/`Congestion`/`Filter`/`Group`),
+/// Light/Small/Full ACK, NAK single+range compression, and malformed-packet rejection.
+namespace srt_wire
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 65u8 && c <= 70u8 {
+        c - 55u8
+    } else {
+        c - 87u8
+    }
+}
+
+priv fn from_hex(s: [u8]) -> Vec<u8> {
+    let n: u64 = s.len() / 2u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let hi: u8 = hex_nibble(s[i * 2u64])
+        let lo: u8 = hex_nibble(s[i * 2u64 + 1u64])
+        out.push((hi << 4u8) | lo)
+        i += 1u64
+    }
+    out
+}
+
+test "wireshark_raw_handshake_v4_ipv6" {
+    // Exact IPv6 UDTv4 Induction capture from srt-protocol 0.5.1 `raw_handshake_ipv6`
+    let wire: Vec<u8> = from_hex("8000000000000000000002b00000000000000004000000023c3b0296000005dc00002000000000010669ead20000000000000000000000000000000001000000")
+    let pkt: PacketView = parse_packet_with_ip_mode(wire.view_of(), true)?
+    match pkt {
+        .Control(c) => {
+            assert c.control_type == CTRL_HANDSHAKE
+            assert c.timestamp == 688u32
+            assert c.dest_socket_id == 0u32
+            match c.body {
+                .Handshake(hs) => {
+                    assert hs.is_v4()
+                    assert !hs.is_v5()
+                    assert hs.socket_type() == .Some(.Datagram)
+                    assert hs.initial_seq == 1_010_500_246u32
+                    assert hs.max_packet_size == 1500u32
+                    assert hs.max_flow_window_size == 8192u32
+                    assert hs.shake_type == .Induction
+                    assert hs.socket_id == 0x0669_EAD2u32
+                    assert hs.syn_cookie == 0u32
+                    match hs.peer_ip {
+                        .V6 { octets } => {
+                            assert octets[12u64] == 1u8
+                            assert octets[15u64] == 0u8
+                        }
+                        .V4 { .. } => assert false,
+                    }
+
+                    // Re-serialize and confirm byte-for-byte identity
+                    let w: SrtWriter = SrtWriter.new()
+                    w.write_handshake_v4(
+                        c.timestamp, c.dest_socket_id, .Datagram,
+                        hs.initial_seq, hs.max_packet_size, hs.max_flow_window_size,
+                        hs.shake_type, hs.socket_id, hs.syn_cookie, hs.peer_ip,
+                    )?
+                    let re: Vec<u8> = w.finish()?
+                    assert slice_eq(wire.view_of(), re.view_of())
+                }
+                _ => assert false,
+            }
+        }
+        .Data(_) => assert false,
+    }
+}
+
+test "wireshark_raw_handshake_v5_hsreq_and_sid" {
+    // Exact HSv5 Conclusion + HSREQ + SID ("abcdefghij") capture from srt-protocol 0.5.1 `raw_handshake_sid`
+    let wire: Vec<u8> = from_hex("800000000000000000000b1400000000000000050000000563444b2e000005dc00002000ffffffff37eb0ee52154fbd60100007f0000000000000000000000000001000300010401000000bf0014001400050003646362616867666500006a69")
+    let pkt: PacketView = parse_packet(wire.view_of())?
+    match pkt {
+        .Control(c) => {
+            assert c.timestamp == 2836u32
+            assert c.dest_socket_id == 0u32
+            match c.body {
+                .Handshake(hs) => {
+                    assert hs.is_v5()
+                    assert hs.key_size() == .Unspecified
+                    assert hs.has_hs_ext_flag()
+                    assert !hs.has_km_ext_flag()
+                    assert hs.has_config_ext_flag()
+                    assert hs.initial_seq == 1_665_420_078u32
+                    assert hs.max_packet_size == 1500u32
+                    assert hs.max_flow_window_size == 8192u32
+                    assert hs.shake_type == .Conclusion
+                    assert hs.socket_id == 0x37EB_0EE5u32
+                    assert hs.syn_cookie == 559_217_622u32
+                    assert hs.peer_ip == PeerIp.v4(127u8, 0u8, 0u8, 1u8)
+
+                    let it: HandshakeExtIter = hs.extensions()
+                    let ext0: Option<HandshakeExt> = it.next()?
+                    match ext0 {
+                        .Some(.HsReq(h)) => {
+                            assert h.version == SrtVersion.new(1u8, 4u8, 1u8)
+                            assert h.flags.bits == SRT_FLAG_LIVE_DEFAULT
+                            assert h.flags.has_tsbpdsnd()
+                            assert h.flags.has_tsbpdrcv()
+                            assert h.flags.has_crypt()
+                            assert h.flags.has_tlpktdrop()
+                            assert h.flags.has_periodic_nak()
+                            assert h.flags.has_rexmit_flag()
+                            assert !h.flags.has_stream()
+                            assert h.flags.has_packet_filter()
+                            assert h.recv_tsbpd_delay == 20u16
+                            assert h.send_tsbpd_delay == 20u16
+                        }
+                        _ => assert false,
+                    }
+                    let ext1: Option<HandshakeExt> = it.next()?
+                    match ext1 {
+                        .Some(.Sid(sid)) => {
+                            assert sid.eq_str("abcdefghij")
+                            assert sid.len() == 10u64
+                        }
+                        _ => assert false,
+                    }
+                    assert it.next()? is .None
+
+                    // Re-encode with SrtWriter and confirm byte-for-byte identity
+                    let w: SrtWriter = SrtWriter.new()
+                    w.begin_handshake_v5(
+                        c.timestamp, c.dest_socket_id, .Unspecified,
+                        hs.initial_seq, hs.max_packet_size, hs.max_flow_window_size,
+                        .Conclusion, hs.socket_id, hs.syn_cookie, PeerIp.v4(127u8, 0u8, 0u8, 1u8),
+                    )?
+                    w.write_ext_hs(false, SrtHandshakeExt {
+                        version: SrtVersion.new(1u8, 4u8, 1u8),
+                        flags: SrtFlags.from_bits(SRT_FLAG_LIVE_DEFAULT),
+                        recv_tsbpd_delay: 20u16,
+                        send_tsbpd_delay: 20u16,
+                    })?
+                    w.write_ext_sid("abcdefghij")?
+                    w.end_handshake_v5()?
+                    let re: Vec<u8> = w.finish()?
+                    assert slice_eq(wire.view_of(), re.view_of())
+                }
+                _ => assert false,
+            }
+        }
+        .Data(_) => assert false,
+    }
+}
+
+test "wireshark_ffmpeg_unordered_hsreq_sid_kmreq_aes256" {
+    // Exact FFmpeg capture from srt-protocol 0.5.1 `test_unordered_hs_extensions`
+    let wire: Vec<u8> = from_hex("80000000000000000000dea800000000000000050004000751dca3b8000005b800002000ffffffff025c84b8da7ee4e70100007f0000000000000000000000000001000300010402000000bf003c003c000500033a3a212365683d75000000780003001212202901000000000200020000000408437937d8c23ce2090754c5a7a9e608c14631aef7ac0b8a46b77b8c0b97d4061e565dcb86e4c5cc3701e1f992a5b2de3651c937c94f3333a6")
+    let pkt: PacketView = parse_packet(wire.view_of())?
+    match pkt {
+        .Control(c) => {
+            assert c.timestamp == 57_000u32
+            match c.body {
+                .Handshake(hs) => {
+                    assert hs.key_size() == .Aes256
+                    assert hs.has_hs_ext_flag()
+                    assert hs.has_km_ext_flag()
+                    assert hs.has_config_ext_flag()
+                    assert hs.initial_seq == 1_373_414_328u32
+                    assert hs.max_packet_size == 1464u32
+                    assert hs.socket_id == 0x025C_84B8u32
+                    assert hs.syn_cookie == 0xDA7E_E4E7u32
+
+                    let it: HandshakeExtIter = hs.extensions()
+                    let saw_hs: bool = false
+                    let saw_sid: bool = false
+                    let saw_km: bool = false
+                    loop {
+                        let .Some(ext) = it.next()? else { break }
+                        match ext {
+                            .HsReq(h) => {
+                                saw_hs = true
+                                assert h.version == SrtVersion.new(1u8, 4u8, 2u8)
+                                assert h.recv_tsbpd_delay == 60u16
+                                assert h.send_tsbpd_delay == 60u16
+                            }
+                            .Sid(s) => {
+                                saw_sid = true
+                                assert s.eq_str("#!::u=hex")
+                            }
+                            .KmReq(km) => {
+                                saw_km = true
+                                assert km.version == KM_VERSION_1
+                                assert km.packet_type == .KeyingMaterial
+                                assert km.sign == KM_SIGNATURE_HAI
+                                assert km.kk == KM_KK_EVEN
+                                assert km.has_even_key()
+                                assert !km.has_odd_key()
+                                assert km.key_count() == 1u64
+                                assert km.ke_ki == 0u32
+                                assert km.cipher == .AesCtr
+                                assert km.auth == .None
+                                assert km.se == .Srt
+                                assert km.salt_len == 16u16
+                                assert km.key_len == 32u16
+                                assert km.salt.len() == 16u64
+                                assert km.wrapped_key.len() == 40u64
+                                let exp_salt: Vec<u8> = from_hex("437937d8c23ce2090754c5a7a9e608c1")
+                                let exp_wrap: Vec<u8> = from_hex("4631aef7ac0b8a46b77b8c0b97d4061e565dcb86e4c5cc3701e1f992a5b2de3651c937c94f3333a6")
+                                assert slice_eq(km.salt, exp_salt.view_of())
+                                assert slice_eq(km.wrapped_key, exp_wrap.view_of())
+                            }
+                            _ => assert false,
+                        }
+                    }
+                    assert saw_hs && saw_sid && saw_km
+                }
+                _ => assert false,
+            }
+        }
+        .Data(_) => assert false,
+    }
+}
+
+test "handshake_v5_induction_rejections_and_all_extensions" {
+    // 1. HSv5 Induction with AES-192 advertised + SRT_MAGIC_CODE
+    let w: SrtWriter = SrtWriter.new()
+    w.write_handshake_v5_induction(
+        10_000u32, 0u32, .Aes192, 99_001u32, 1500u32, 25600u32,
+        0xCAFE_BABEu32, 0x1122_3344u32, PeerIp.v4(10u8, 0u8, 0u8, 42u8),
+    )?
+    let ind_raw: Vec<u8> = w.finish()?
+    assert ind_raw.len() == 64u64
+    match parse_packet(ind_raw.view_of())? {
+        .Control(c) => match c.body {
+            .Handshake(hs) => {
+                assert hs.is_v5()
+                assert hs.has_magic_code()
+                assert hs.key_size() == .Aes192
+                assert hs.shake_type == .Induction
+                assert hs.peer_ip == PeerIp.v4(10u8, 0u8, 0u8, 42u8)
+                let ext_it: HandshakeExtIter = hs.extensions()
+                assert ext_it.next()? is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // 2. Handshake Rejection classifications (Core, Server, User)
+    let st_core: ShakeType = ShakeType.from_raw(REJECT_CORE_BADSECRET)?
+    assert st_core.is_rejection() && st_core.is_core_reject() && !st_core.is_server_reject()
+    let st_srv: ShakeType = ShakeType.from_raw(REJECT_SERVER_UNAUTHORIZED)?
+    assert st_srv.is_rejection() && st_srv.is_server_reject()
+    let st_usr: ShakeType = ShakeType.from_raw(3500i32)?
+    assert st_usr.is_rejection() && st_usr.is_user_reject()
+
+    // 3. HSv5 Conclusion with HSRSP + AES-GCM KMRSP (Both Even+Odd keys!) + SID + Congestion + Filter + Group
+    let salt: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    // 2 keys * 16 bytes (AES-128) + 8 byte wrap IV = 40 bytes
+    let wrapped_both: [u8; 40] = [0xABu8; 40]
+    let w2: SrtWriter = SrtWriter.new()
+    w2.begin_handshake_v5(
+        500_000u32, 0x7777u32, .Aes128, 777u32, 1456u32, 8192u32,
+        .Conclusion, 0x8888u32, 0x9999u32, PeerIp.v4(192u8, 168u8, 1u8, 5u8),
+    )?
+    w2.write_ext_hs(true, SrtHandshakeExt {
+        version: SrtVersion.v1_5_4(),
+        flags: SrtFlags.from_bits(SRT_FLAG_LIVE_DEFAULT | SRT_FLAG_SECDIST),
+        recv_tsbpd_delay: 120u16,
+        send_tsbpd_delay: 250u16,
+    })?
+    w2.write_ext_km(
+        true, .KeyingMaterial, KM_KK_BOTH, 7u32, .AesGcm, .AesGcm, salt, wrapped_both,
+    )?
+    w2.write_ext_sid("#!::r=live/studio1,m=publish")?
+    w2.write_ext_congestion("live")?
+    w2.write_ext_filter("fec,cols:10,rows:5")?
+    w2.write_ext_group(GroupExt {
+        group_type: GROUP_TYPE_MAIN_BACKUP,
+        flags: GROUP_FLAG_MSG_SYNC,
+        weight: 500u16,
+    })?
+    w2.end_handshake_v5()?
+    let raw2: Vec<u8> = w2.finish()?
+
+    match parse_packet(raw2.view_of())? {
+        .Control(c) => match c.body {
+            .Handshake(hs) => {
+                assert hs.validate_extensions()? == 6u64
+                let it: HandshakeExtIter = hs.extensions()
+                match it.next()? {
+                    .Some(.HsRsp(h)) => {
+                        assert h.version == SrtVersion.v1_5_4()
+                        assert h.flags.has_secdist()
+                        assert h.recv_tsbpd_delay == 120u16
+                        assert h.send_tsbpd_delay == 250u16
+                    }
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.KmRsp(km)) => {
+                        assert km.has_even_key() && km.has_odd_key()
+                        assert km.key_count() == 2u64
+                        assert km.ke_ki == 7u32
+                        assert km.cipher == .AesGcm && km.auth == .AesGcm
+                        assert km.key_len == 16u16
+                        assert km.wrapped_key.len() == 40u64
+                    }
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.Sid(s)) => assert s.eq_str("#!::r=live/studio1,m=publish"),
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.Congestion(cg)) => assert cg.eq_str("live"),
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.Filter(fl)) => assert fl.eq_str("fec,cols:10,rows:5"),
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.Group(g)) => {
+                        assert g.group_type == GROUP_TYPE_MAIN_BACKUP
+                        assert g.flags == GROUP_FLAG_MSG_SYNC
+                        assert g.weight == 500u16
+                    }
+                    _ => assert false,
+                }
+                assert it.next()? is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+}
+
+test "ack_light_small_full_and_short_full_ack" {
+    // 1. Light ACK (4B CIF)
+    let w1: SrtWriter = SrtWriter.new()
+    w1.write_light_ack(1234u32, 0x100u32, 55_555u32)?
+    let r1: Vec<u8> = w1.finish()?
+    assert r1.len() == 20u64
+    match parse_packet(r1.view_of())? {
+        .Control(c) => match c.body {
+            .Ack(a) => {
+                assert a.kind == .Light
+                assert a.ack_number == 0u32
+                assert a.last_ack_seq == 55_555u32
+                assert a.packets_receiving_rate is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // 2. Small ACK (16B CIF, ack_number = 0)
+    let w2: SrtWriter = SrtWriter.new()
+    w2.write_small_ack(2000u32, 0x200u32, 60_000u32, 15_000i32, 2_500i32, 8192u32)?
+    let r2: Vec<u8> = w2.finish()?
+    assert r2.len() == 32u64
+    match parse_packet(r2.view_of())? {
+        .Control(c) => match c.body {
+            .Ack(a) => {
+                assert a.kind == .Small
+                assert a.ack_number == 0u32
+                assert a.last_ack_seq == 60_000u32
+                assert a.rtt == 15_000i32
+                assert a.rtt_var == 2_500i32
+                assert a.available_buffer == 8192u32
+                assert a.packets_receiving_rate is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // 3. Full ACK (28B CIF, ack_number != 0)
+    let w3: SrtWriter = SrtWriter.new()
+    w3.write_full_ack(
+        113_703u32, 2_453_706_529u32, 17u32, 282_049_186u32,
+        10_002i32, 1_000i32, 1314u32, 500u32, 10_000u32, 650_000u32,
+    )?
+    let r3: Vec<u8> = w3.finish()?
+    assert r3.len() == 44u64
+    match parse_packet(r3.view_of())? {
+        .Control(c) => match c.body {
+            .Ack(a) => {
+                assert a.kind == .Full
+                assert a.ack_number == 17u32
+                assert a.last_ack_seq == 282_049_186u32
+                assert a.rtt == 10_002i32
+                assert a.rtt_var == 1_000i32
+                assert a.available_buffer == 1314u32
+                assert a.packets_receiving_rate == .Some(500u32)
+                assert a.estimated_link_capacity == .Some(10_000u32)
+                assert a.receiving_rate == .Some(650_000u32)
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // 4. Real Wireshark short Full ACK from srt-protocol 0.5.1 `short_ack` (16B CIF, ack_number=14)
+    let wire_short: Vec<u8> = from_hex("800200000000000e000246e5d96d5e1a389c24780000452900007bb000001fa9")
+    match parse_packet(wire_short.view_of())? {
+        .Control(c) => match c.body {
+            .Ack(a) => {
+                assert a.kind == .Full
+                assert a.ack_number == 14u32
+                assert a.last_ack_seq == 0x389C_2478u32
+                assert a.rtt == 0x4529i32
+                assert a.rtt_var == 0x7BB0i32
+                assert a.available_buffer == 0x1FA9u32
+                assert a.packets_receiving_rate is .None
+                assert a.estimated_link_capacity is .None
+                assert a.receiving_rate is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+}
+
+test "nak_single_range_wrap_and_malformed_rejection" {
+    let entries: [NakEntry; 4] = [
+        .Range { start: 1u32, end: 5u32 },
+        .Single { seq: 9u32 },
+        .Range { start: 11u32, end: 13u32 },
+        .Range { start: SEQ_NUMBER_MAX - 2u32, end: 3u32 },
+    ]
+    let w: SrtWriter = SrtWriter.new()
+    w.write_nak(44_444u32, 0x3333u32, entries)?
+    let wire: Vec<u8> = w.finish()?
+    // 16B header + (2 + 1 + 2 + 2) * 4 = 44 bytes
+    assert wire.len() == 44u64
+
+    match parse_packet(wire.view_of())? {
+        .Control(c) => match c.body {
+            .Nak(nak) => {
+                assert nak.entry_count == 4u64
+                assert nak.word_count() == 7u64
+                assert !nak.is_empty()
+                let it: NakLossIter = nak.entries()
+                assert it.next() == .Some(.Range { start: 1u32, end: 5u32 })
+                assert it.next() == .Some(.Single { seq: 9u32 })
+                assert it.next() == .Some(.Range { start: 11u32, end: 13u32 })
+                let wrap_e: Option<NakEntry> = it.next()
+                assert wrap_e == .Some(.Range { start: SEQ_NUMBER_MAX - 2u32, end: 3u32 })
+                if wrap_e is .Some(e) {
+                    assert e.packet_count() == 6u64
+                }
+                assert it.next() is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // Malformed NAK 1: unterminated range
+    let bad1: [u8; 20] = [
+        0x80u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x80u8, 0x00u8, 0x00u8, 0x0Au8,
+    ]
+    let rej1: bool = false
+    let _ = parse_packet(bad1) catch {
+        SrtError.InvalidLossList => { rej1 = true; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+        _ => { assert false; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+    }
+    assert rej1
+
+    // Malformed NAK 2: backwards range (10..=5)
+    let bad2: [u8; 24] = [
+        0x80u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x80u8, 0x00u8, 0x00u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x05u8,
+    ]
+    let rej2: bool = false
+    let _ = parse_packet(bad2) catch {
+        SrtError.InvalidLossList => { rej2 = true; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+        _ => { assert false; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+    }
+    assert rej2
+
+    // Malformed NAK 3: range end has bit 31 set
+    let bad3: [u8; 24] = [
+        0x80u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x80u8, 0x00u8, 0x00u8, 0x0Au8, 0x80u8, 0x00u8, 0x00u8, 0x0Cu8,
+    ]
+    let rej3: bool = false
+    let _ = parse_packet(bad3) catch {
+        SrtError.InvalidLossList => { rej3 = true; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+        _ => { assert false; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+    }
+    assert rej3
+}
+
+test "all_remaining_control_types_and_user_defined" {
+    // KeepAlive (0x0001)
+    let w_ka: SrtWriter = SrtWriter.new()
+    w_ka.write_keepalive(101u32, 0x10u32)?
+    let ka_raw: Vec<u8> = w_ka.finish()?
+    assert ka_raw.len() == 20u64
+    match parse_packet(ka_raw.view_of())? {
+        .Control(c) => assert c.body is .KeepAlive && c.timestamp == 101u32 && c.dest_socket_id == 0x10u32,
+        .Data(_) => assert false,
+    }
+
+    // CongestionWarning (0x0004)
+    let w_cw: SrtWriter = SrtWriter.new()
+    w_cw.write_congestion_warning(202u32, 0x20u32)?
+    let cw_raw: Vec<u8> = w_cw.finish()?
+    match parse_packet(cw_raw.view_of())? {
+        .Control(c) => assert c.body is .CongestionWarning && c.timestamp == 202u32,
+        .Data(_) => assert false,
+    }
+
+    // Shutdown (0x0005)
+    let w_sd: SrtWriter = SrtWriter.new()
+    w_sd.write_shutdown(303u32, 0x30u32)?
+    let sd_raw: Vec<u8> = w_sd.finish()?
+    match parse_packet(sd_raw.view_of())? {
+        .Control(c) => assert c.body is .Shutdown && c.dest_socket_id == 0x30u32,
+        .Data(_) => assert false,
+    }
+
+    // ACKACK (0x0006)
+    let w_a2: SrtWriter = SrtWriter.new()
+    w_a2.write_ackack(125_812u32, 8313u32, 831u32)?
+    let a2_raw: Vec<u8> = w_a2.finish()?
+    assert a2_raw.len() == 20u64
+    match parse_packet(a2_raw.view_of())? {
+        .Control(c) => match c.body {
+            .AckAck { ack_number } => assert ack_number == 831u32,
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // DropReq (0x0007)
+    let w_dr: SrtWriter = SrtWriter.new()
+    w_dr.write_drop_req(404u32, 0x40u32, 123u32, 13u32, 100u32)?
+    let dr_raw: Vec<u8> = w_dr.finish()?
+    assert dr_raw.len() == 24u64
+    match parse_packet(dr_raw.view_of())? {
+        .Control(c) => match c.body {
+            .DropReq(dr) => {
+                assert dr.msg_id == 123u32
+                assert dr.first_seq == 13u32
+                assert dr.last_seq == 100u32
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // PeerError (0x0008)
+    let w_pe: SrtWriter = SrtWriter.new()
+    w_pe.write_peer_error(505u32, 0x50u32, 4000u32)?
+    let pe_raw: Vec<u8> = w_pe.finish()?
+    match parse_packet(pe_raw.view_of())? {
+        .Control(c) => match c.body {
+            .PeerError { error_code } => assert error_code == 4000u32,
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // UserDefined (0x7FFF): Wireshark Reject packet from srt-protocol `raw_srt_packet_test`
+    let wire_rej: Vec<u8> = from_hex("FFFF000000000000000189702BFFEFF2000103010000001E00000078")
+    match parse_packet(wire_rej.view_of())? {
+        .Control(c) => {
+            assert c.control_type == CTRL_USER_DEFINED
+            assert c.timestamp == 100_720u32
+            assert c.dest_socket_id == 738_193_394u32
+            assert c.body is .UserDefined(.Reject)
+        }
+        .Data(_) => assert false,
+    }
+
+    // UserDefined (0x7FFF): KeyRefreshRequest (KMREQ)
+    let salt: [u8; 16] = [0x11u8; 16]
+    let wrap: [u8; 32] = [0x22u8; 32] // AES-192 (24B) + 8B wrap IV
+    let w_km: SrtWriter = SrtWriter.new()
+    w_km.write_user_defined_km(
+        606u32, 0x60u32, false, .KeyingMaterial, KM_KK_ODD, 42u32,
+        .AesCtr, .None, salt, wrap,
+    )?
+    let km_raw: Vec<u8> = w_km.finish()?
+    match parse_packet(km_raw.view_of())? {
+        .Control(c) => match c.body {
+            .UserDefined(.KmReq(km)) => {
+                assert km.has_odd_key() && !km.has_even_key()
+                assert km.ke_ki == 42u32
+                assert km.key_len == 24u16
+                assert slice_eq(km.salt, salt)
+                assert slice_eq(km.wrapped_key, wrap)
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+}
+
+test "control_packet_error_rejections" {
+    // ACKACK with ack_number == 0 must fail with ZeroAckNumber
+    let zero_ack2: [u8; 20] = [
+        0x80u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let rej_z: bool = false
+    let _ = parse_packet(zero_ack2) catch {
+        SrtError.ZeroAckNumber => { rej_z = true; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+        _ => { assert false; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+    }
+    assert rej_z
+
+    // Unknown control type 0x0009
+    let bad_ct: [u8; 16] = [
+        0x80u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let rej_ct: bool = false
+    let _ = parse_packet(bad_ct) catch {
+        SrtError.InvalidControlType { raw } => {
+            assert raw == 9u16
+            rej_ct = true
+            .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive })
+        }
+        _ => { assert false; .Control(ControlPacketView { control_type: 0u16, subtype: 0u16, type_specific_info: 0u32, timestamp: 0u32, dest_socket_id: 0u32, body: .KeepAlive }) }
+    }
+    assert rej_ct
+
+    // KeyMaterial GCM cipher with Auth::None must fail with InvalidAuthType
+    let bad_km: [u8; 56] = [
+        0x12u8, 0x20u8, 0x29u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x00u8, 0x02u8, 0x00u8,
+        0x00u8, 0x00u8, 0x04u8, 0x04u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let rej_km: bool = false
+    let _ = parse_key_material(bad_km) catch {
+        SrtError.InvalidAuthType { raw } => {
+            assert raw == 0u8
+            rej_km = true
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: KM_SIGNATURE_HAI,
+                kk: 0u8, ke_ki: 0u32, cipher: .None, auth: .None, se: .Srt,
+                salt_len: 0u16, key_len: 16u16, salt: [], wrapped_key: [],
+            }
+        }
+        _ => {
+            assert false
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: KM_SIGNATURE_HAI,
+                kk: 0u8, ke_ki: 0u32, cipher: .None, auth: .None, se: .Srt,
+                salt_len: 0u16, key_len: 16u16, salt: [], wrapped_key: [],
+            }
+        }
+    }
+    assert rej_km
+}
+
+test "wireshark_raw_handshake_srt_and_crypto_vectors" {
+    // Exact HSv5 Conclusion + HSREQ capture from srt-protocol `raw_handshake_srt`
+    let wire1: Vec<u8> = from_hex("8000000000000000000F9EC400000000000000050000000144BEA60D000005DC00002000FFFFFFFF3D6936B6E3E405DD0100007F00000000000000000000000000010003000103010000002F00780000")
+    match parse_packet(wire1.view_of())? {
+        .Control(c) => {
+            assert c.timestamp == 1_023_684u32
+            match c.body {
+                .Handshake(hs) => {
+                    assert hs.initial_seq == 1_153_345_037u32
+                    assert hs.socket_id == 1_030_305_462u32
+                    assert hs.syn_cookie == 0xE3E4_05DDu32
+                    let it: HandshakeExtIter = hs.extensions()
+                    match it.next()? {
+                        .Some(.HsReq(h)) => {
+                            assert h.version == SrtVersion.new(1u8, 3u8, 1u8)
+                            assert h.flags.bits == 0x2Fu32
+                            assert h.recv_tsbpd_delay == 120u16
+                            assert h.send_tsbpd_delay == 0u16
+                        }
+                        _ => assert false,
+                    }
+                    assert it.next()? is .None
+                }
+                _ => assert false,
+            }
+        }
+        .Data(_) => assert false,
+    }
+
+    // Exact HSv5 Conclusion + HSREQ + KMREQ capture from srt-protocol `raw_handshake_crypto`
+    let wire2: Vec<u8> = from_hex("800000000000000000175E8A0000000000000005000000036FEFB8D8000005DC00002000FFFFFFFF35E790ED5D16CCEA0100007F00000000000000000000000000010003000103010000002F01F401F40003000E122029010000000002000200000004049D75B0AC924C6E4C9EC40FEB4FE973DB1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC")
+    match parse_packet(wire2.view_of())? {
+        .Control(c) => {
+            assert c.timestamp == 1_531_530u32
+            match c.body {
+                .Handshake(hs) => {
+                    assert hs.validate_extensions()? == 2u64
+                    let it: HandshakeExtIter = hs.extensions()
+                    let _ = it.next()?
+                    match it.next()? {
+                        .Some(.KmReq(km)) => {
+                            assert km.key_len == 16u16
+                            assert km.salt_len == 16u16
+                            let exp_salt: Vec<u8> = from_hex("9D75B0AC924C6E4C9EC40FEB4FE973DB")
+                            let exp_wrap: Vec<u8> = from_hex("1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC")
+                            assert slice_eq(km.salt, exp_salt.view_of())
+                            assert slice_eq(km.wrapped_key, exp_wrap.view_of())
+                        }
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+        }
+        .Data(_) => assert false,
+    }
+
+    // Exact HSv5 Conclusion + HSRSP + KMRSP capture from srt-protocol `raw_handshake_crypto_pt2`
+    let wire3: Vec<u8> = from_hex("8000000000000000000000000C110D94000000050000000374B7526E000005DC00002000FFFFFFFF18C1CED1F3819B720100007F00000000000000000000000000020003000103010000003F03E803E80004000E12202901000000000200020000000404D3B3D84BE1188A4EBDA4DA16EA65D522D82DE544E1BE06B6ED8128BF15AA4E18EC50EAA95546B101")
+    match parse_packet(wire3.view_of())? {
+        .Control(c) => {
+            assert c.dest_socket_id == 0x0C11_0D94u32
+            match c.body {
+                .Handshake(hs) => {
+                    assert hs.validate_extensions()? == 2u64
+                    let it: HandshakeExtIter = hs.extensions()
+                    match it.next()? {
+                        .Some(.HsRsp(h)) => {
+                            assert h.recv_tsbpd_delay == 1000u16
+                            assert h.send_tsbpd_delay == 1000u16
+                        }
+                        _ => assert false,
+                    }
+                    match it.next()? {
+                        .Some(.KmRsp(km)) => {
+                            assert km.key_len == 16u16
+                            assert km.cipher == .AesCtr
+                        }
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+        }
+        .Data(_) => assert false,
+    }
+}
+
+test "handshake_unknown_extension_and_user_defined_variants" {
+    // Unknown extension 0x007F inside HSv5 handshake must yield .Unknown and continue to trailing SID
+    let w: SrtWriter = SrtWriter.new()
+    w.begin_handshake_v5(
+        10u32, 0u32, .Unspecified, 100u32, 1500u32, 8192u32,
+        .Waveahand, 0x55u32, 0x66u32, PeerIp.v4(127u8, 0u8, 0u8, 1u8),
+    )?
+    w.write_ext_congestion("live")?
+    w.end_handshake_v5()?
+    let raw: Vec<u8> = w.finish()?
+    // Append unknown extension 0x007F (1 word = 4 bytes) + SID ("abc")
+    let extended: std.bytes.Bytes = std.bytes.Bytes.new()
+    extended.push_bytes(raw.view_of())
+    extended.push_u16_be(0x007Fu16)
+    extended.push_u16_be(1u16)
+    extended.push_bytes([1u8, 2u8, 3u8, 4u8])
+    extended.push_u16_be(SRT_EXT_SID)
+    extended.push_u16_be(1u16)
+    let _ = push_word_swapped_str_bytes(mut extended, "abc")?
+    let ext_raw: Vec<u8> = extended.into_vec()
+
+    match parse_packet(ext_raw.view_of())? {
+        .Control(c) => match c.body {
+            .Handshake(hs) => {
+                assert hs.shake_type == .Waveahand
+                let it: HandshakeExtIter = hs.extensions()
+                match it.next()? {
+                    .Some(.Congestion(cg)) => assert cg.eq_str("live"),
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.Unknown { ext_type, raw: u_raw }) => {
+                        assert ext_type == 0x007Fu16
+                        assert slice_eq(u_raw, [1u8, 2u8, 3u8, 4u8])
+                    }
+                    _ => assert false,
+                }
+                match it.next()? {
+                    .Some(.Sid(s)) => assert s.eq_str("abc"),
+                    _ => assert false,
+                }
+                assert it.next()? is .None
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    // Standalone 0x7FFF UserDefined HSREQ, SID, Congestion, Group, Reject round-trips
+    let wu1: SrtWriter = SrtWriter.new()
+    wu1.write_user_defined_hs(1u32, 2u32, false, SrtHandshakeExt {
+        version: SrtVersion.v1_5_4(),
+        flags: SrtFlags.from_bits(SRT_FLAG_SUPPORTED),
+        recv_tsbpd_delay: 4000u16,
+        send_tsbpd_delay: 3000u16,
+    })?
+    let u1: Vec<u8> = wu1.finish()?
+    match parse_packet(u1.view_of())? {
+        .Control(c) => match c.body {
+            .UserDefined(.HsReq(h)) => {
+                assert h.recv_tsbpd_delay == 4000u16
+                assert h.send_tsbpd_delay == 3000u16
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    let wu2: SrtWriter = SrtWriter.new()
+    wu2.write_user_defined_sid(3u32, 4u32, "Hellohelloheloo")?
+    let u2: Vec<u8> = wu2.finish()?
+    match parse_packet(u2.view_of())? {
+        .Control(c) => match c.body {
+            .UserDefined(.Sid(s)) => assert s.eq_str("Hellohelloheloo"),
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    let wu3: SrtWriter = SrtWriter.new()
+    wu3.write_user_defined_group(5u32, 6u32, GroupExt {
+        group_type: GROUP_TYPE_BROADCAST,
+        flags: GROUP_FLAG_MSG_SYNC,
+        weight: 123u16,
+    })?
+    let u3: Vec<u8> = wu3.finish()?
+    match parse_packet(u3.view_of())? {
+        .Control(c) => match c.body {
+            .UserDefined(.Group(g)) => {
+                assert g.group_type == GROUP_TYPE_BROADCAST
+                assert g.weight == 123u16
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+
+    let wu4: SrtWriter = SrtWriter.new()
+    wu4.write_user_defined_reject(7u32, 8u32)?
+    let u4: Vec<u8> = wu4.finish()?
+    match parse_packet(u4.view_of())? {
+        .Control(c) => assert c.body is .UserDefined(.Reject),
+        .Data(_) => assert false,
+    }
+}
+
+test "slice_writer_bounds_and_state_errors" {
+    let tiny: [u8; 8] = [0u8; 8]
+    let sw: SliceSrtWriter = SliceSrtWriter.new()
+    let got_small: bool = false
+    sw.write_keepalive(mut tiny, 1u32, 2u32) catch {
+        SrtError.BufferTooSmall { needed, available } => {
+            assert needed == 20u64
+            assert available == 8u64
+            got_small = true
+        }
+        _ => assert false,
+    }
+    assert got_small
+
+    // end_handshake_v5 without begin_handshake_v5 must fail HandshakeNotOpen
+    let big: [u8; 128] = [0u8; 128]
+    let got_not_open: bool = false
+    sw.end_handshake_v5(mut big) catch {
+        SrtError.HandshakeNotOpen => { got_not_open = true }
+        _ => assert false,
+    }
+    assert got_not_open
+
+    // Writing another packet while HSv5 is open must fail HandshakeAlreadyOpen
+    sw.begin_handshake_v5(
+        mut big, 1u32, 2u32, .Unspecified, 1u32, 1500u32, 8192u32,
+        .Agreement, 3u32, 4u32, PeerIp.v4(127u8, 0u8, 0u8, 1u8),
+    )?
+    let got_already: bool = false
+    sw.write_keepalive(mut big, 1u32, 2u32) catch {
+        SrtError.HandshakeAlreadyOpen => { got_already = true }
+        _ => assert false,
+    }
+    assert got_already
+    sw.end_handshake_v5(mut big)?
+    assert sw.written_len() == 64u64
+}
+
+test "key_material_and_handshake_validation_matrix" {
+    // 1. Bad KM signature (!= 0x2029)
+    let bad_sign: [u8; 56] = [
+        0x12u8, 0x12u8, 0x34u8, 0x01u8,
+        0u8, 0u8, 0u8, 0u8, 0x02u8, 0x00u8, 0x02u8, 0u8, 0u8, 0u8, 0x04u8, 0x04u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let got_sign: bool = false
+    let _ = parse_key_material(bad_sign) catch {
+        SrtError.InvalidKeySign { found } => {
+            assert found == 0x1234u16
+            got_sign = true
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: 0u16, kk: 0u8, ke_ki: 0u32,
+                cipher: .None, auth: .None, se: .Srt, salt_len: 0u16, key_len: 16u16,
+                salt: [], wrapped_key: [],
+            }
+        }
+        _ => {
+            assert false
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: 0u16, kk: 0u8, ke_ki: 0u32,
+                cipher: .None, auth: .None, se: .Srt, salt_len: 0u16, key_len: 16u16,
+                salt: [], wrapped_key: [],
+            }
+        }
+    }
+    assert got_sign
+
+    // 2. Bad KM stream encapsulation (UDP = 1 instead of SRT = 2)
+    let bad_se: [u8; 56] = [
+        0x12u8, 0x20u8, 0x29u8, 0x01u8,
+        0u8, 0u8, 0u8, 0u8, 0x02u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0x04u8, 0x04u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let got_se: bool = false
+    let _ = parse_key_material(bad_se) catch {
+        SrtError.StreamEncapsulationNotSrt => {
+            got_se = true
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: 0u16, kk: 0u8, ke_ki: 0u32,
+                cipher: .None, auth: .None, se: .Srt, salt_len: 0u16, key_len: 16u16,
+                salt: [], wrapped_key: [],
+            }
+        }
+        _ => {
+            assert false
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: 0u16, kk: 0u8, ke_ki: 0u32,
+                cipher: .None, auth: .None, se: .Srt, salt_len: 0u16, key_len: 16u16,
+                salt: [], wrapped_key: [],
+            }
+        }
+    }
+    assert got_se
+
+    // 3. Bad KM key length (klen/4 = 5 -> 20 bytes, invalid)
+    let bad_klen: [u8; 60] = [
+        0x12u8, 0x20u8, 0x29u8, 0x01u8,
+        0u8, 0u8, 0u8, 0u8, 0x02u8, 0x00u8, 0x02u8, 0u8, 0u8, 0u8, 0x04u8, 0x05u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let got_klen: bool = false
+    let _ = parse_key_material(bad_klen) catch {
+        SrtError.InvalidKeyLength { key_len } => {
+            assert key_len == 20u32
+            got_klen = true
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: 0u16, kk: 0u8, ke_ki: 0u32,
+                cipher: .None, auth: .None, se: .Srt, salt_len: 0u16, key_len: 16u16,
+                salt: [], wrapped_key: [],
+            }
+        }
+        _ => {
+            assert false
+            KeyMaterialView {
+                version: 1u8, packet_type: .KeyingMaterial, sign: 0u16, kk: 0u8, ke_ki: 0u32,
+                cipher: .None, auth: .None, se: .Srt, salt_len: 0u16, key_len: 16u16,
+                salt: [], wrapped_key: [],
+            }
+        }
+    }
+    assert got_klen
+
+    // 4. Invalid Handshake version (version == 6)
+    let bad_ver: [u8; 48] = [0u8; 48]
+    bad_ver[3u64] = 6u8
+    let got_ver: bool = false
+    let _ = parse_handshake(bad_ver, false) catch {
+        SrtError.InvalidHandshakeVersion { version } => {
+            assert version == 6i32
+            got_ver = true
+            HandshakeView {
+                version: 4i32, encryption_field: 0u16, extension_field: 2u16,
+                initial_seq: 0u32, max_packet_size: 0u32, max_flow_window_size: 0u32,
+                shake_type: .Induction, socket_id: 0u32, syn_cookie: 0u32,
+                peer_ip: PeerIp.v4(0u8, 0u8, 0u8, 0u8), extensions_bytes: [],
+            }
+        }
+        _ => {
+            assert false
+            HandshakeView {
+                version: 4i32, encryption_field: 0u16, extension_field: 2u16,
+                initial_seq: 0u32, max_packet_size: 0u32, max_flow_window_size: 0u32,
+                shake_type: .Induction, socket_id: 0u32, syn_cookie: 0u32,
+                peer_ip: PeerIp.v4(0u8, 0u8, 0u8, 0u8), extensions_bytes: [],
+            }
+        }
+    }
+    assert got_ver
+
+    // 5. Invalid ShakeType (raw == 500, neither in -2..=1 nor >= 1000)
+    let got_st: bool = false
+    let _ = ShakeType.from_raw(500i32) catch {
+        SrtError.InvalidShakeType { raw } => {
+            assert raw == 500i32
+            got_st = true
+            .Induction
+        }
+        _ => { assert false; .Induction }
+    }
+    assert got_st
+
+    // 6. Invalid UDTv4 SocketType (raw == 3)
+    let got_sock: bool = false
+    let _ = SocketType.from_raw(3u16) catch {
+        SrtError.InvalidSocketType { raw } => {
+            assert raw == 3u16
+            got_sock = true
+            .Datagram
+        }
+        _ => { assert false; .Datagram }
+    }
+    assert got_sock
+
+    // 7. Multi-byte UTF-8 StreamID round-trip ("#!::r=live/câmera-1")
+    let utf8_sid: str = "#!::r=live/c\u{00E2}mera-1"
+    let w: SrtWriter = SrtWriter.new()
+    w.write_user_defined_sid(100u32, 200u32, utf8_sid)?
+    let wire: Vec<u8> = w.finish()?
+    match parse_packet(wire.view_of())? {
+        .Control(c) => match c.body {
+            .UserDefined(.Sid(s)) => {
+                assert s.eq_str(utf8_sid)
+                assert s.to_string()? == utf8_sid
+            }
+            _ => assert false,
+        },
+        .Data(_) => assert false,
+    }
+}

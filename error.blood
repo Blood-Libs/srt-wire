@@ -1,0 +1,514 @@
+/// Zero-allocation error taxonomy (`SrtError`), 31-bit/26-bit modular sequence/message
+/// arithmetic, 32-bit word-swapped UTF-8 string view (`WordSwappedStrView`), and checked
+/// binary helpers for Haivision SRT v1.5 & UDTv4.
+///
+/// Every error variant and helper view is `@derive(Copy, Eq, Show)` so zero-allocation
+/// readers and `@budget(max_heap_allocs: 0)` callers stay heap-free on all paths.
+namespace srt_wire
+
+/// Maximum exclusive value for 31-bit SRT/UDT packet sequence numbers (`2^31`).
+pub const SEQ_NUMBER_MAX: u32 = 0x8000_0000u32
+/// Mask for 31-bit packet sequence numbers (`2^31 - 1`).
+pub const SEQ_NUMBER_MASK: u32 = 0x7FFF_FFFFu32
+/// Half of the 31-bit sequence space (`2^30`), used for circular ordering.
+pub const SEQ_NUMBER_MAX_DIFF: u32 = 0x4000_0000u32
+
+/// Maximum exclusive value for 26-bit SRT/UDT message numbers (`2^26`).
+pub const MSG_NUMBER_MAX: u32 = 0x0400_0000u32
+/// Mask for 26-bit message numbers (`2^26 - 1`).
+pub const MSG_NUMBER_MASK: u32 = 0x03FF_FFFFu32
+/// Half of the 26-bit message space (`2^25`), used for circular ordering.
+pub const MSG_NUMBER_MAX_DIFF: u32 = 0x0200_0000u32
+
+/// All recoverable wire parsing, validation, and encoding errors for SRT v1.5 & UDTv4.
+@derive(Copy, Eq, Show)
+pub enum SrtError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Caller-provided destination slice was too small for the encoded packet.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed format or `u64` bounds.
+    IntegerOverflow
+    /// Data packet header carried reserved encryption key flag `0b11`.
+    InvalidKeyFlag { pub raw: u8 }
+    /// Control packet carried an unknown 15-bit control type code.
+    InvalidControlType { pub raw: u16 }
+    /// Handshake declared a UDT/SRT version other than `4` or `5`.
+    InvalidHandshakeVersion { pub version: i32 }
+    /// Handshake v4 declared a socket type other than `1` (Stream) or `2` (Datagram).
+    InvalidSocketType { pub raw: u16 }
+    /// Handshake declared an invalid shake type (not `1`, `0`, `-1`, `-2`, or `>= 1000`).
+    InvalidShakeType { pub raw: i32 }
+    /// NAK loss list was misaligned, unterminated, marked range-end with bit 31, or backwards.
+    InvalidLossList
+    /// ACKACK (ACK2) or Full ACK carried an invalid zero ACK sequence number.
+    ZeroAckNumber
+    /// SRT `0x7FFF` custom control packet declared an unsupported extension type.
+    InvalidSrtExtensionType { pub raw: u16 }
+    /// HaiCrypt Key Material header had invalid reserved/flag bits or malformed layout.
+    InvalidKeyMaterial
+    /// HaiCrypt Key Material declared a version other than `1`.
+    InvalidKeyVersion { pub version: u8 }
+    /// HaiCrypt Key Material declared a packet type other than `1` (MS) or `2` (KM).
+    InvalidKeyPacketType { pub raw: u8 }
+    /// HaiCrypt Key Material signature did not equal `0x2029` (`"HAI"`).
+    InvalidKeySign { pub found: u16 }
+    /// HaiCrypt Key Material declared an unknown cipher code (outside `0..=4`).
+    InvalidCipherType { pub raw: u8 }
+    /// HaiCrypt Key Material declared an unknown auth code or invalid cipher/auth pairing.
+    InvalidAuthType { pub raw: u8 }
+    /// HaiCrypt Key Material declared an unknown stream encapsulation (outside `1..=2`).
+    InvalidStreamEncapsulation { pub raw: u8 }
+    /// HaiCrypt Key Material declared UDP encapsulation instead of SRT (`SE = 2`).
+    StreamEncapsulationNotSrt
+    /// HaiCrypt Key Material declared a key length other than `16`, `24`, or `32` bytes.
+    InvalidKeyLength { pub key_len: u32 }
+    /// Word-swapped string (`SID`/`Congestion`/`Filter`) contained an embedded NUL byte.
+    NullCharInString
+    /// Word-swapped string (`SID`/`Congestion`/`Filter`) was not valid UTF-8.
+    InvalidUtf8
+    /// Writer received out-of-range or inconsistent parameters.
+    InvalidWriterInput
+    /// Attempted to append a handshake extension or finish a handshake without `begin_handshake_v5`.
+    HandshakeNotOpen
+    /// Attempted to start a new packet while an open HSv5 handshake frame has not been closed.
+    HandshakeAlreadyOpen
+}
+
+// ---------------------------------------------------------------------------
+// Checked Unsigned Arithmetic & Zero-Alloc Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { SrtError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { SrtError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+pub fn store_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = ((v >> 8u16) & 0xFFu16).to_u8()
+    dst[at + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+@inline(always)
+pub fn store_u16_le(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v & 0xFFu16).to_u8()
+    dst[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn store_u32_le(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = (v & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline(always)
+pub fn slice_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn slice_zero(mut dst: [u8], at: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[at + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 31-bit Modular Sequence Number & 26-bit Message Number Arithmetic
+// ---------------------------------------------------------------------------
+
+/// Truncates a raw `u32` into the 31-bit SRT sequence number space (`0..2^31`).
+@inline(always)
+pub fn seq_truncate(raw: u32) -> u32 {
+    raw & SEQ_NUMBER_MASK
+}
+
+/// Adds `offset` modulo `2^31` to a 31-bit sequence number.
+@inline(always)
+@overflow(wrap)
+pub fn seq_add(seq: u32, offset: u32) -> u32 {
+    ((seq & SEQ_NUMBER_MASK) + offset) & SEQ_NUMBER_MASK
+}
+
+/// Subtracts `offset` modulo `2^31` from a 31-bit sequence number.
+@inline(always)
+@overflow(wrap)
+pub fn seq_sub(seq: u32, offset: u32) -> u32 {
+    ((seq & SEQ_NUMBER_MASK) - (offset & SEQ_NUMBER_MASK)) & SEQ_NUMBER_MASK
+}
+
+/// Forward circular distance from `other` to `seq` in the 31-bit sequence space (`0..2^31`).
+@inline(always)
+pub fn seq_diff(seq: u32, other: u32) -> u32 {
+    let a: u32 = seq & SEQ_NUMBER_MASK
+    let b: u32 = other & SEQ_NUMBER_MASK
+    if a >= b {
+        a - b
+    } else {
+        SEQ_NUMBER_MAX - (b - a)
+    }
+}
+
+/// Circular comparison of two 31-bit sequence numbers (`-1` if `a < b`, `0` if `a == b`, `1` if `a > b`).
+///
+/// Matches Haivision SRT `seqcmp` and `srt-protocol`'s antisymmetric antipode tie-break:
+/// when the circular distance equals `2^30`, breaks the tie on the raw unsigned values.
+@inline(always)
+pub fn seq_cmp(a_raw: u32, b_raw: u32) -> i32 {
+    let a: u32 = a_raw & SEQ_NUMBER_MASK
+    let b: u32 = b_raw & SEQ_NUMBER_MASK
+    if a == b {
+        return 0i32
+    }
+    let diff: u32 = seq_diff(a, b)
+    if diff < SEQ_NUMBER_MAX_DIFF {
+        1i32
+    } else if diff == SEQ_NUMBER_MAX_DIFF {
+        if a < b { -1i32 } else { 1i32 }
+    } else {
+        -1i32
+    }
+}
+
+/// Truncates a raw `u32` into the 26-bit SRT message number space (`0..2^26`).
+@inline(always)
+pub fn msg_truncate(raw: u32) -> u32 {
+    raw & MSG_NUMBER_MASK
+}
+
+/// Adds `offset` modulo `2^26` to a 26-bit message number.
+@inline(always)
+@overflow(wrap)
+pub fn msg_add(msg: u32, offset: u32) -> u32 {
+    ((msg & MSG_NUMBER_MASK) + offset) & MSG_NUMBER_MASK
+}
+
+/// Forward circular distance from `other` to `msg` in the 26-bit message space (`0..2^26`).
+@inline(always)
+pub fn msg_diff(msg: u32, other: u32) -> u32 {
+    let a: u32 = msg & MSG_NUMBER_MASK
+    let b: u32 = other & MSG_NUMBER_MASK
+    if a >= b {
+        a - b
+    } else {
+        MSG_NUMBER_MAX - (b - a)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation 32-Bit Word-Swapped UTF-8 String View (SID / Congestion / Filter)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a validated SRT 32-bit word-swapped UTF-8 string
+/// (RFC `draft-sharabayko-srt-01` §3.2.1.3: Stream ID, Congestion, and Filter extensions).
+///
+/// On the wire, each 4-byte chunk `[a, b, c, d]` of UTF-8 bytes is stored in reverse
+/// byte order `[d, c, b, a]` (equivalently a big-endian chunk written as a little-endian
+/// 32-bit word), with trailing NUL padding in the final word.
+@derive(Copy)
+pub struct WordSwappedStrView {
+    pub raw: [u8]
+    pub decoded_len: u64
+}
+
+/// Returns the `idx`-th decoded UTF-8 byte (`0 <= idx < decoded_len`) in O(1) with 0 allocations.
+@inline(always)
+priv fn raw_word_swapped_byte(raw: [u8], idx: u64) -> u8 {
+    let word_base: u64 = idx & 0xFFFF_FFFF_FFFF_FFFCu64
+    let lane: u64 = 3u64 - (idx & 3u64)
+    raw[word_base + lane]
+}
+
+/// Strict zero-allocation RFC 3629 UTF-8 validator over a word-swapped byte stream.
+priv fn validate_word_swapped_utf8(raw: [u8], n: u64) fails { SrtError } {
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = raw_word_swapped_byte(raw, i)
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                fail .InvalidUtf8
+            }
+            let b1: u8 = raw_word_swapped_byte(raw, i + 1u64)
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                fail .InvalidUtf8
+            }
+            let b1: u8 = raw_word_swapped_byte(raw, i + 1u64)
+            let b2: u8 = raw_word_swapped_byte(raw, i + 2u64)
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                fail .InvalidUtf8
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n {
+                fail .InvalidUtf8
+            }
+            let b1: u8 = raw_word_swapped_byte(raw, i + 1u64)
+            let b2: u8 = raw_word_swapped_byte(raw, i + 2u64)
+            let b3: u8 = raw_word_swapped_byte(raw, i + 3u64)
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 {
+                fail .InvalidUtf8
+            }
+            i += 4u64
+        } else {
+            fail .InvalidUtf8
+        }
+    }
+}
+
+/// Strict zero-allocation RFC 3629 UTF-8 + non-NUL validator for plain byte slices (writer input).
+pub fn validate_utf8_no_nul(s: [u8]) fails { SrtError } {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b0: u8 = s[i]
+        if b0 == 0u8 {
+            fail .NullCharInString
+        }
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                fail .InvalidUtf8
+            }
+            let b1: u8 = s[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                fail .InvalidUtf8
+            }
+            let b1: u8 = s[i + 1u64]
+            let b2: u8 = s[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                fail .InvalidUtf8
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n {
+                fail .InvalidUtf8
+            }
+            let b1: u8 = s[i + 1u64]
+            let b2: u8 = s[i + 2u64]
+            let b3: u8 = s[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                fail .InvalidUtf8
+            }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 {
+                fail .InvalidUtf8
+            }
+            i += 4u64
+        } else {
+            fail .InvalidUtf8
+        }
+    }
+}
+
+/// Parses and validates a 32-bit word-swapped SRT string slice with zero heap allocations.
+///
+/// Validates 4-byte wire alignment, strips trailing NUL padding in the final word,
+/// rejects any embedded NUL byte (`NullCharInString`), and validates RFC 3629 UTF-8.
+pub fn parse_word_swapped_str(raw: [u8]) -> WordSwappedStrView fails { SrtError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return WordSwappedStrView { raw, decoded_len: 0u64 }
+    }
+    if (n & 3u64) != 0u64 {
+        fail .Truncated { needed: ((n >> 2u64) + 1u64) * 4u64, available: n }
+    }
+
+    // All preceding full words must contain no NUL bytes.
+    let prefix_len: u64 = n - 4u64
+    let i: u64 = 0u64
+    while i < prefix_len {
+        if raw[i] == 0u8 {
+            fail .NullCharInString
+        }
+        i += 1u64
+    }
+
+    // Final word `[w0, w1, w2, w3]` decodes to `[a, b, c, d] = [w3, w2, w1, w0]`.
+    let a: u8 = raw[prefix_len + 3u64]
+    let b: u8 = raw[prefix_len + 2u64]
+    let c: u8 = raw[prefix_len + 1u64]
+    let d: u8 = raw[prefix_len]
+
+    let tail_len: u64 = if d != 0u8 {
+        if a == 0u8 || b == 0u8 || c == 0u8 {
+            fail .NullCharInString
+        }
+        4u64
+    } else if c != 0u8 {
+        if a == 0u8 || b == 0u8 {
+            fail .NullCharInString
+        }
+        3u64
+    } else if b != 0u8 {
+        if a == 0u8 {
+            fail .NullCharInString
+        }
+        2u64
+    } else {
+        if a == 0u8 {
+            fail .NullCharInString
+        }
+        1u64
+    }
+
+    let decoded_len: u64 = prefix_len + tail_len
+    validate_word_swapped_utf8(raw, decoded_len)?
+    WordSwappedStrView { raw, decoded_len }
+}
+
+@inline(always)
+pub fn WordSwappedStrView.len(s: WordSwappedStrView) -> u64 {
+    s.decoded_len
+}
+
+@inline(always)
+pub fn WordSwappedStrView.is_empty(s: WordSwappedStrView) -> bool {
+    s.decoded_len == 0u64
+}
+
+/// Returns the `idx`-th decoded UTF-8 byte (`0 <= idx < s.len()`) without heap allocation.
+@inline(always)
+pub fn WordSwappedStrView.byte_at(s: WordSwappedStrView, idx: u64) -> u8 {
+    raw_word_swapped_byte(s.raw, idx)
+}
+
+/// Decodes the word-swapped UTF-8 bytes into caller-provided `mut dst`, returning bytes written.
+pub fn WordSwappedStrView.decode_into(s: WordSwappedStrView, mut dst: [u8]) -> u64 fails { SrtError } {
+    if dst.len() < s.decoded_len {
+        fail .BufferTooSmall { needed: s.decoded_len, available: dst.len() }
+    }
+    let i: u64 = 0u64
+    while i < s.decoded_len {
+        dst[i] = raw_word_swapped_byte(s.raw, i)
+        i += 1u64
+    }
+    s.decoded_len
+}
+
+/// Zero-allocation byte-for-byte equality comparison against a plain UTF-8 slice.
+pub fn WordSwappedStrView.eq_bytes(s: WordSwappedStrView, expected: [u8]) -> bool {
+    if s.decoded_len != expected.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.decoded_len {
+        if raw_word_swapped_byte(s.raw, i) != expected[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation equality comparison against a Blood `str`.
+pub fn WordSwappedStrView.eq_str(s: WordSwappedStrView, expected: str) -> bool {
+    s.eq_bytes(expected)
+}
+
+/// Allocates and returns a decoded `Vec<u8>` copy of the UTF-8 string bytes.
+pub fn WordSwappedStrView.to_bytes(s: WordSwappedStrView) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.decoded_len)
+    let i: u64 = 0u64
+    while i < s.decoded_len {
+        out.push(raw_word_swapped_byte(s.raw, i))
+        i += 1u64
+    }
+    out
+}
+
+/// Allocates and returns a decoded `str` (UTF-8 already verified at parse time).
+pub fn WordSwappedStrView.to_string(s: WordSwappedStrView) -> str fails { SrtError } {
+    let bytes: Vec<u8> = s.to_bytes()
+    std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}

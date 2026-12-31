@@ -1,0 +1,1399 @@
+/// Canonical Haivision SRT v1.5 & UDTv4 packet encoders:
+/// - `SliceSrtWriter`: `@derive(Copy)` zero-allocation writer directly into caller-owned `mut [u8]`
+/// - `SrtWriter`: growable writer over `std.bytes.Bytes`
+///
+/// Every serialized packet (Data, Handshake v4/v5 with `HSREQ`/`HSRSP`/`KMREQ`/`KMRSP`/`SID`/
+/// `Congestion`/`Filter`/`Group`, KeepAlive, Light/Small/Full ACK, NAK single+range,
+/// CongestionWarning, Shutdown, ACKACK, DropReq, PeerError, and `0x7FFF` UserDefined) is
+/// 100% wire-compatible with Haivision `libsrt` and Rust `srt-protocol 0.5.1`.
+namespace srt_wire
+
+// ---------------------------------------------------------------------------
+// Shared Encoding & Validation Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the number of 32-bit words needed to store a word-swapped string of `byte_len` bytes.
+@inline(always)
+pub fn word_swapped_word_count(byte_len: u64) -> u64 {
+    div_ceil_u64(byte_len, 4u64)
+}
+
+/// Validates a KeyMaterial input tuple before serialization (shared by both writers).
+priv fn validate_km_write(
+    kk: u8,
+    cipher: CipherType,
+    auth: AuthType,
+    salt: [u8],
+    wrapped_key: [u8],
+) -> u16 fails { SrtError } {
+    let kk_clean: u8 = kk & 0x03u8
+    if kk_clean == 0u8 {
+        fail .InvalidWriterInput
+    }
+    match cipher {
+        .AesGcm => {
+            if !(auth is .AesGcm) {
+                fail .InvalidAuthType { raw: auth.to_raw() }
+            }
+        }
+        _ => {
+            if auth is .AesGcm {
+                fail .InvalidAuthType { raw: auth.to_raw() }
+            }
+        }
+    }
+    let slen: u64 = salt.len()
+    if (slen & 3u64) != 0u64 || slen > 1020u64 {
+        fail .InvalidWriterInput
+    }
+    let num_keys: u64 = (kk_clean & 1u8).to_u64() + ((kk_clean >> 1u8) & 1u8).to_u64()
+    let wlen: u64 = wrapped_key.len()
+    if wlen <= 8u64 {
+        fail .InvalidWriterInput
+    }
+    let keys_bytes: u64 = wlen - 8u64
+    if (keys_bytes % num_keys) != 0u64 {
+        fail .InvalidWriterInput
+    }
+    let klen: u64 = keys_bytes / num_keys
+    if klen != 16u64 && klen != 24u64 && klen != 32u64 {
+        fail .InvalidKeyLength { key_len: klen.to_u32() }
+    }
+    klen.to_u16()
+}
+
+/// Validates a NAK entry list and returns total wire byte length (`4 * total_words`).
+priv fn validate_nak_entries(entries: [NakEntry]) -> u64 fails { SrtError } {
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    let words: u64 = 0u64
+    while i < n {
+        match entries[i] {
+            .Single { .. } => {
+                words += 1u64
+            }
+            .Range { start, end } => {
+                let s: u32 = start & SEQ_NUMBER_MASK
+                let e: u32 = end & SEQ_NUMBER_MASK
+                if seq_cmp(s, e) >= 0i32 {
+                    fail .InvalidLossList
+                }
+                words += 2u64
+            }
+        }
+        i += 1u64
+    }
+    checked_mul_u64(words, 4u64)?
+}
+
+@inline(always)
+priv fn slice_reserve(dst_len: u64, pos: u64, need: u64) -> u64 fails { SrtError } {
+    let end: u64 = checked_add_u64(pos, need)?
+    if end > dst_len {
+        fail .BufferTooSmall { needed: end, available: dst_len }
+    }
+    end
+}
+
+/// Encodes UTF-8 `text` as 32-bit word-swapped LE words into `dst[at..]`, returning bytes written.
+pub fn write_word_swapped_str_slice(mut dst: [u8], at: u64, text: [u8]) -> u64 fails { SrtError } {
+    validate_utf8_no_nul(text)?
+    let n: u64 = text.len()
+    let words: u64 = word_swapped_word_count(n)
+    let out_bytes: u64 = checked_mul_u64(words, 4u64)?
+    let _ = slice_reserve(dst.len(), at, out_bytes)?
+
+    let i: u64 = 0u64
+    let full_bytes: u64 = (n >> 2u64) << 2u64
+    while i < full_bytes {
+        dst[at + i] = text[i + 3u64]
+        dst[at + i + 1u64] = text[i + 2u64]
+        dst[at + i + 2u64] = text[i + 1u64]
+        dst[at + i + 3u64] = text[i]
+        i += 4u64
+    }
+
+    let rem: u64 = n - full_bytes
+    if rem == 1u64 {
+        dst[at + i] = 0u8
+        dst[at + i + 1u64] = 0u8
+        dst[at + i + 2u64] = 0u8
+        dst[at + i + 3u64] = text[i]
+    } else if rem == 2u64 {
+        dst[at + i] = 0u8
+        dst[at + i + 1u64] = 0u8
+        dst[at + i + 2u64] = text[i + 1u64]
+        dst[at + i + 3u64] = text[i]
+    } else if rem == 3u64 {
+        dst[at + i] = 0u8
+        dst[at + i + 1u64] = text[i + 2u64]
+        dst[at + i + 2u64] = text[i + 1u64]
+        dst[at + i + 3u64] = text[i]
+    }
+    out_bytes
+}
+
+/// Appends UTF-8 `text` as 32-bit word-swapped LE words to `std.bytes.Bytes`.
+pub fn push_word_swapped_str_bytes(mut buf: std.bytes.Bytes, text: [u8]) -> u64 fails { SrtError } {
+    validate_utf8_no_nul(text)?
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    let full_bytes: u64 = (n >> 2u64) << 2u64
+    while i < full_bytes {
+        buf.push_byte(text[i + 3u64])
+        buf.push_byte(text[i + 2u64])
+        buf.push_byte(text[i + 1u64])
+        buf.push_byte(text[i])
+        i += 4u64
+    }
+    let rem: u64 = n - full_bytes
+    if rem == 1u64 {
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_byte(text[i])
+    } else if rem == 2u64 {
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_byte(text[i + 1u64])
+        buf.push_byte(text[i])
+    } else if rem == 3u64 {
+        buf.push_byte(0u8)
+        buf.push_byte(text[i + 2u64])
+        buf.push_byte(text[i + 1u64])
+        buf.push_byte(text[i])
+    }
+    word_swapped_word_count(n) * 4u64
+}
+
+@inline(always)
+priv fn write_ctrl_hdr_slice(
+    mut dst: [u8],
+    at: u64,
+    ctrl_type: u16,
+    subtype: u16,
+    type_specific_info: u32,
+    timestamp: u32,
+    dest_socket_id: u32,
+) {
+    store_u16_be(mut dst, at, 0x8000u16 | (ctrl_type & 0x7FFFu16))
+    store_u16_be(mut dst, at + 2u64, subtype)
+    store_u32_be(mut dst, at + 4u64, type_specific_info)
+    store_u32_be(mut dst, at + 8u64, timestamp)
+    store_u32_be(mut dst, at + 12u64, dest_socket_id)
+}
+
+@inline(always)
+priv fn push_ctrl_hdr_bytes(
+    mut buf: std.bytes.Bytes,
+    ctrl_type: u16,
+    subtype: u16,
+    type_specific_info: u32,
+    timestamp: u32,
+    dest_socket_id: u32,
+) {
+    buf.push_u16_be(0x8000u16 | (ctrl_type & 0x7FFFu16))
+    buf.push_u16_be(subtype)
+    buf.push_u32_be(type_specific_info)
+    buf.push_u32_be(timestamp)
+    buf.push_u32_be(dest_socket_id)
+}
+
+@inline(always)
+priv fn write_peer_ip_slice(mut dst: [u8], at: u64, peer_ip: PeerIp) {
+    match peer_ip {
+        .V4 { octets } => {
+            dst[at] = octets[3u64]
+            dst[at + 1u64] = octets[2u64]
+            dst[at + 2u64] = octets[1u64]
+            dst[at + 3u64] = octets[0u64]
+            slice_zero(mut dst, at + 4u64, 12u64)
+        }
+        .V6 { octets } => {
+            let i: u64 = 0u64
+            while i < 16u64 {
+                dst[at + i] = octets[i]
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn push_peer_ip_bytes(mut buf: std.bytes.Bytes, peer_ip: PeerIp) {
+    match peer_ip {
+        .V4 { octets } => {
+            buf.push_byte(octets[3u64])
+            buf.push_byte(octets[2u64])
+            buf.push_byte(octets[1u64])
+            buf.push_byte(octets[0u64])
+            let i: u64 = 0u64
+            while i < 12u64 {
+                buf.push_byte(0u8)
+                i += 1u64
+            }
+        }
+        .V6 { octets } => {
+            let i: u64 = 0u64
+            while i < 16u64 {
+                buf.push_byte(octets[i])
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn write_km_body_slice(
+    mut dst: [u8],
+    at: u64,
+    packet_type: KmPacketType,
+    kk: u8,
+    ke_ki: u32,
+    cipher: CipherType,
+    auth: AuthType,
+    key_len: u16,
+    salt: [u8],
+    wrapped_key: [u8],
+) {
+    dst[at] = (KM_VERSION_1 << 4u8) | (packet_type.to_raw() & 0x0Fu8)
+    store_u16_be(mut dst, at + 1u64, KM_SIGNATURE_HAI)
+    dst[at + 3u64] = kk & 0x03u8
+    store_u32_be(mut dst, at + 4u64, ke_ki)
+    dst[at + 8u64] = cipher.to_raw()
+    dst[at + 9u64] = auth.to_raw()
+    dst[at + 10u64] = StreamEncapsulation.Srt.to_raw()
+    dst[at + 11u64] = 0u8
+    store_u16_be(mut dst, at + 12u64, 0u16)
+    dst[at + 14u64] = (salt.len() >> 2u64).to_u8()
+    dst[at + 15u64] = (key_len >> 2u16).to_u8()
+    slice_copy(mut dst, at + 16u64, salt)
+    slice_copy(mut dst, at + 16u64 + salt.len(), wrapped_key)
+}
+
+@inline(always)
+priv fn push_km_body_bytes(
+    mut buf: std.bytes.Bytes,
+    packet_type: KmPacketType,
+    kk: u8,
+    ke_ki: u32,
+    cipher: CipherType,
+    auth: AuthType,
+    key_len: u16,
+    salt: [u8],
+    wrapped_key: [u8],
+) {
+    buf.push_byte((KM_VERSION_1 << 4u8) | (packet_type.to_raw() & 0x0Fu8))
+    buf.push_u16_be(KM_SIGNATURE_HAI)
+    buf.push_byte(kk & 0x03u8)
+    buf.push_u32_be(ke_ki)
+    buf.push_byte(cipher.to_raw())
+    buf.push_byte(auth.to_raw())
+    buf.push_byte(StreamEncapsulation.Srt.to_raw())
+    buf.push_byte(0u8)
+    buf.push_u16_be(0u16)
+    buf.push_byte((salt.len() >> 2u64).to_u8())
+    buf.push_byte((key_len >> 2u16).to_u8())
+    buf.push_bytes(salt)
+    buf.push_bytes(wrapped_key)
+}
+
+// ---------------------------------------------------------------------------
+// 1. SliceSrtWriter — @derive(Copy) Zero-Allocation Writer Over mut [u8]
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` SRT v1.5 / UDTv4 packet writer directly into caller-owned `mut [u8]`.
+///
+/// Tracks the write cursor and optional open HSv5 handshake frame (so `end_handshake_v5`
+/// automatically backpatches `HS_EXT_FLAG_HSREQ | HS_EXT_FLAG_KMREQ | HS_EXT_FLAG_CONFIG`).
+@derive(Copy, Eq, Show)
+pub struct SliceSrtWriter {
+    priv pos: u64
+    priv hs_open: bool
+    priv hs_ext_flags_offset: u64
+    priv hs_ext_flags: u16
+}
+
+@inline(always)
+pub fn SliceSrtWriter.new() -> SliceSrtWriter {
+    SliceSrtWriter {
+        pos: 0u64,
+        hs_open: false,
+        hs_ext_flags_offset: 0u64,
+        hs_ext_flags: 0u16,
+    }
+}
+
+@inline(always)
+pub fn SliceSrtWriter.written_len(w: SliceSrtWriter) -> u64 {
+    w.pos
+}
+
+@inline(always)
+pub fn SliceSrtWriter.reset(mut w: SliceSrtWriter) {
+    w.pos = 0u64
+    w.hs_open = false
+    w.hs_ext_flags_offset = 0u64
+    w.hs_ext_flags = 0u16
+}
+
+/// Encodes an SRT/UDTv4 Data Packet (`F = 0`) into `dst[w.pos..]`.
+pub fn SliceSrtWriter.write_data_packet(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    hdr: DataHeader,
+    payload: [u8],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let need: u64 = checked_add_u64(SRT_HEADER_LEN, payload.len())?
+    let end: u64 = slice_reserve(dst.len(), w.pos, need)?
+    let flags_byte: u8 = hdr.position.to_header_mask()
+        | (if hdr.order_flag { 0x20u8 } else { 0u8 })
+        | hdr.key_flag.to_header_mask()
+        | (if hdr.retransmitted_flag { 0x04u8 } else { 0u8 })
+    let w1: u32 = (hdr.message_number & MSG_NUMBER_MASK) | (flags_byte.to_u32() << 24u32)
+    store_u32_be(mut dst, w.pos, hdr.seq_number & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, w.pos + 4u64, w1)
+    store_u32_be(mut dst, w.pos + 8u64, hdr.timestamp)
+    store_u32_be(mut dst, w.pos + 12u64, hdr.dest_socket_id)
+    slice_copy(mut dst, w.pos + SRT_HEADER_LEN, payload)
+    w.pos = end
+}
+
+/// Encodes a UDTv4 Handshake packet (64 bytes total).
+pub fn SliceSrtWriter.write_handshake_v4(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    socket_type: SocketType,
+    initial_seq: u32,
+    max_packet_size: u32,
+    max_flow_window_size: u32,
+    shake_type: ShakeType,
+    socket_id: u32,
+    syn_cookie: u32,
+    peer_ip: PeerIp,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, SRT_HEADER_LEN + HANDSHAKE_FIXED_LEN)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_HANDSHAKE, 0u16, 0u32, timestamp, dest_socket_id)
+    let b: u64 = w.pos + SRT_HEADER_LEN
+    store_u32_be(mut dst, b, UDT_VERSION_4.to_u32())
+    store_u16_be(mut dst, b + 4u64, 0u16)
+    store_u16_be(mut dst, b + 6u64, socket_type.to_raw())
+    store_u32_be(mut dst, b + 8u64, initial_seq & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, b + 12u64, max_packet_size)
+    store_u32_be(mut dst, b + 16u64, max_flow_window_size)
+    store_u32_be(mut dst, b + 20u64, shake_type.to_raw().to_u32())
+    store_u32_be(mut dst, b + 24u64, socket_id)
+    store_u32_be(mut dst, b + 28u64, syn_cookie)
+    write_peer_ip_slice(mut dst, b + 32u64, peer_ip)
+    w.pos = end
+}
+
+/// Encodes an SRT HSv5 Induction packet (64 bytes, `extension_field = SRT_MAGIC_CODE = 0x4A17`).
+pub fn SliceSrtWriter.write_handshake_v5_induction(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    key_size: KeySize,
+    initial_seq: u32,
+    max_packet_size: u32,
+    max_flow_window_size: u32,
+    socket_id: u32,
+    syn_cookie: u32,
+    peer_ip: PeerIp,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, SRT_HEADER_LEN + HANDSHAKE_FIXED_LEN)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_HANDSHAKE, 0u16, 0u32, timestamp, dest_socket_id)
+    let b: u64 = w.pos + SRT_HEADER_LEN
+    store_u32_be(mut dst, b, SRT_VERSION_5.to_u32())
+    store_u16_be(mut dst, b + 4u64, key_size.to_encryption_field())
+    store_u16_be(mut dst, b + 6u64, SRT_MAGIC_CODE)
+    store_u32_be(mut dst, b + 8u64, initial_seq & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, b + 12u64, max_packet_size)
+    store_u32_be(mut dst, b + 16u64, max_flow_window_size)
+    store_u32_be(mut dst, b + 20u64, ShakeType.Induction.to_raw().to_u32())
+    store_u32_be(mut dst, b + 24u64, socket_id)
+    store_u32_be(mut dst, b + 28u64, syn_cookie)
+    write_peer_ip_slice(mut dst, b + 32u64, peer_ip)
+    w.pos = end
+}
+
+/// Begins a non-induction SRT HSv5 handshake (e.g. `Conclusion`, `Waveahand`, `Agreement`,
+/// `Rejection`). Append zero or more extensions via `write_ext_*`, then call `end_handshake_v5`.
+pub fn SliceSrtWriter.begin_handshake_v5(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    key_size: KeySize,
+    initial_seq: u32,
+    max_packet_size: u32,
+    max_flow_window_size: u32,
+    shake_type: ShakeType,
+    socket_id: u32,
+    syn_cookie: u32,
+    peer_ip: PeerIp,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    if shake_type is .Induction {
+        fail .InvalidWriterInput
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, SRT_HEADER_LEN + HANDSHAKE_FIXED_LEN)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_HANDSHAKE, 0u16, 0u32, timestamp, dest_socket_id)
+    let b: u64 = w.pos + SRT_HEADER_LEN
+    store_u32_be(mut dst, b, SRT_VERSION_5.to_u32())
+    store_u16_be(mut dst, b + 4u64, key_size.to_encryption_field())
+    store_u16_be(mut dst, b + 6u64, 0u16)
+    store_u32_be(mut dst, b + 8u64, initial_seq & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, b + 12u64, max_packet_size)
+    store_u32_be(mut dst, b + 16u64, max_flow_window_size)
+    store_u32_be(mut dst, b + 20u64, shake_type.to_raw().to_u32())
+    store_u32_be(mut dst, b + 24u64, socket_id)
+    store_u32_be(mut dst, b + 28u64, syn_cookie)
+    write_peer_ip_slice(mut dst, b + 32u64, peer_ip)
+    w.hs_open = true
+    w.hs_ext_flags_offset = b + 6u64
+    w.hs_ext_flags = 0u16
+    w.pos = end
+}
+
+/// Appends an `HSREQ` (`1`) or `HSRSP` (`2`) extension inside an open HSv5 handshake.
+pub fn SliceSrtWriter.write_ext_hs(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    is_response: bool,
+    ext: SrtHandshakeExt,
+) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 16u64)?
+    let ext_type: u16 = if is_response { SRT_EXT_HSRSP } else { SRT_EXT_HSREQ }
+    store_u16_be(mut dst, w.pos, ext_type)
+    store_u16_be(mut dst, w.pos + 2u64, 3u16)
+    store_u32_be(mut dst, w.pos + 4u64, ext.version.to_u32())
+    store_u32_be(mut dst, w.pos + 8u64, ext.flags.bits)
+    store_u16_be(mut dst, w.pos + 12u64, ext.recv_tsbpd_delay)
+    store_u16_be(mut dst, w.pos + 14u64, ext.send_tsbpd_delay)
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_HSREQ
+    w.pos = end
+}
+
+/// Appends a `KMREQ` (`3`) or `KMRSP` (`4`) HaiCrypt Key Material extension inside an open HSv5 handshake.
+pub fn SliceSrtWriter.write_ext_km(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    is_response: bool,
+    packet_type: KmPacketType,
+    kk: u8,
+    ke_ki: u32,
+    cipher: CipherType,
+    auth: AuthType,
+    salt: [u8],
+    wrapped_key: [u8],
+) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    let key_len: u16 = validate_km_write(kk, cipher, auth, salt, wrapped_key)?
+    let body_len: u64 = KM_HEADER_LEN + salt.len() + wrapped_key.len()
+    let words: u64 = body_len >> 2u64
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + body_len)?
+    let ext_type: u16 = if is_response { SRT_EXT_KMRSP } else { SRT_EXT_KMREQ }
+    store_u16_be(mut dst, w.pos, ext_type)
+    store_u16_be(mut dst, w.pos + 2u64, words.to_u16())
+    write_km_body_slice(mut dst, w.pos + 4u64, packet_type, kk, ke_ki, cipher, auth, key_len, salt, wrapped_key)
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_KMREQ
+    w.pos = end
+}
+
+/// Appends a word-swapped `SID` (`5`) Stream ID extension inside an open HSv5 handshake.
+pub fn SliceSrtWriter.write_ext_sid(mut w: SliceSrtWriter, mut dst: [u8], sid: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    validate_utf8_no_nul(sid)?
+    let words: u64 = word_swapped_word_count(sid.len())
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let body_len: u64 = words * 4u64
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + body_len)?
+    store_u16_be(mut dst, w.pos, SRT_EXT_SID)
+    store_u16_be(mut dst, w.pos + 2u64, words.to_u16())
+    let _ = write_word_swapped_str_slice(mut dst, w.pos + 4u64, sid)?
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+    w.pos = end
+}
+
+/// Appends a word-swapped `Congestion` (`6`) extension inside an open HSv5 handshake.
+pub fn SliceSrtWriter.write_ext_congestion(mut w: SliceSrtWriter, mut dst: [u8], cong: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    validate_utf8_no_nul(cong)?
+    let words: u64 = word_swapped_word_count(cong.len())
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let body_len: u64 = words * 4u64
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + body_len)?
+    store_u16_be(mut dst, w.pos, SRT_EXT_CONGESTION)
+    store_u16_be(mut dst, w.pos + 2u64, words.to_u16())
+    let _ = write_word_swapped_str_slice(mut dst, w.pos + 4u64, cong)?
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+    w.pos = end
+}
+
+/// Appends a word-swapped `Filter` (`7`) extension inside an open HSv5 handshake.
+pub fn SliceSrtWriter.write_ext_filter(mut w: SliceSrtWriter, mut dst: [u8], filter_text: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    validate_utf8_no_nul(filter_text)?
+    let words: u64 = word_swapped_word_count(filter_text.len())
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let body_len: u64 = words * 4u64
+    let end: u64 = slice_reserve(dst.len(), w.pos, 4u64 + body_len)?
+    store_u16_be(mut dst, w.pos, SRT_EXT_FILTER)
+    store_u16_be(mut dst, w.pos + 2u64, words.to_u16())
+    let _ = write_word_swapped_str_slice(mut dst, w.pos + 4u64, filter_text)?
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+    w.pos = end
+}
+
+/// Appends a `Group` (`8`) extension inside an open HSv5 handshake.
+pub fn SliceSrtWriter.write_ext_group(mut w: SliceSrtWriter, mut dst: [u8], g: GroupExt) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 8u64)?
+    store_u16_be(mut dst, w.pos, SRT_EXT_GROUP)
+    store_u16_be(mut dst, w.pos + 2u64, 1u16)
+    dst[w.pos + 4u64] = g.group_type
+    dst[w.pos + 5u64] = g.flags
+    store_u16_le(mut dst, w.pos + 6u64, g.weight)
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+    w.pos = end
+}
+
+/// Closes an open HSv5 handshake, backpatching `extension_field` with accumulated `HS_EXT_FLAG_*` bits.
+pub fn SliceSrtWriter.end_handshake_v5(mut w: SliceSrtWriter, mut dst: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    store_u16_be(mut dst, w.hs_ext_flags_offset, w.hs_ext_flags)
+    w.hs_open = false
+    w.hs_ext_flags_offset = 0u64
+    w.hs_ext_flags = 0u16
+}
+
+/// Encodes a KeepAlive packet (20 bytes including canonical 4-byte unused word).
+pub fn SliceSrtWriter.write_keepalive(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 20u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_KEEPALIVE, 0u16, 0u32, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, 0u32)
+    w.pos = end
+}
+
+/// Encodes a Light ACK packet (20 bytes: 16B header + 4B `last_ack_seq`).
+pub fn SliceSrtWriter.write_light_ack(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    last_ack_seq: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 20u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_ACK, 0u16, 0u32, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, last_ack_seq & SEQ_NUMBER_MASK)
+    w.pos = end
+}
+
+/// Encodes a Small ACK packet (32 bytes: 16B header + 16B CIF, `ack_number = 0`).
+pub fn SliceSrtWriter.write_small_ack(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    last_ack_seq: u32,
+    rtt: i32,
+    rtt_var: i32,
+    available_buffer: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 32u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_ACK, 0u16, 0u32, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, last_ack_seq & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, w.pos + 20u64, rtt.to_u32())
+    store_u32_be(mut dst, w.pos + 24u64, rtt_var.to_u32())
+    store_u32_be(mut dst, w.pos + 28u64, available_buffer)
+    w.pos = end
+}
+
+/// Encodes a Full ACK packet (44 bytes: 16B header + 28B CIF, `ack_number != 0`).
+pub fn SliceSrtWriter.write_full_ack(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    ack_number: u32,
+    last_ack_seq: u32,
+    rtt: i32,
+    rtt_var: i32,
+    available_buffer: u32,
+    packets_receiving_rate: u32,
+    estimated_link_capacity: u32,
+    receiving_rate: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    if ack_number == 0u32 {
+        fail .ZeroAckNumber
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 44u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_ACK, 0u16, ack_number, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, last_ack_seq & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, w.pos + 20u64, rtt.to_u32())
+    store_u32_be(mut dst, w.pos + 24u64, rtt_var.to_u32())
+    store_u32_be(mut dst, w.pos + 28u64, available_buffer)
+    store_u32_be(mut dst, w.pos + 32u64, packets_receiving_rate)
+    store_u32_be(mut dst, w.pos + 36u64, estimated_link_capacity)
+    store_u32_be(mut dst, w.pos + 40u64, receiving_rate)
+    w.pos = end
+}
+
+/// Encodes a NAK loss report packet (`Single` + `Range` entries) into `dst[w.pos..]`.
+pub fn SliceSrtWriter.write_nak(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    entries: [NakEntry],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let cif_bytes: u64 = validate_nak_entries(entries)?
+    let need: u64 = checked_add_u64(SRT_HEADER_LEN, cif_bytes)?
+    let end: u64 = slice_reserve(dst.len(), w.pos, need)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_NAK, 0u16, 0u32, timestamp, dest_socket_id)
+    let out_pos: u64 = w.pos + SRT_HEADER_LEN
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        match entries[i] {
+            .Single { seq } => {
+                store_u32_be(mut dst, out_pos, seq & SEQ_NUMBER_MASK)
+                out_pos += 4u64
+            }
+            .Range { start, end: r_end } => {
+                store_u32_be(mut dst, out_pos, 0x8000_0000u32 | (start & SEQ_NUMBER_MASK))
+                store_u32_be(mut dst, out_pos + 4u64, r_end & SEQ_NUMBER_MASK)
+                out_pos += 8u64
+            }
+        }
+        i += 1u64
+    }
+    w.pos = end
+}
+
+/// Encodes a CongestionWarning packet (20 bytes).
+pub fn SliceSrtWriter.write_congestion_warning(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 20u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_CONGESTION_WARNING, 0u16, 0u32, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, 0u32)
+    w.pos = end
+}
+
+/// Encodes a Shutdown packet (20 bytes).
+pub fn SliceSrtWriter.write_shutdown(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 20u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_SHUTDOWN, 0u16, 0u32, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, 0u32)
+    w.pos = end
+}
+
+/// Encodes an ACKACK (ACK2) packet (20 bytes, rejects `ack_number == 0`).
+pub fn SliceSrtWriter.write_ackack(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    ack_number: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    if ack_number == 0u32 {
+        fail .ZeroAckNumber
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 20u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_ACKACK, 0u16, ack_number, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, 0u32)
+    w.pos = end
+}
+
+/// Encodes a Message Drop Request packet (24 bytes: 16B header + `first_seq` + `last_seq`).
+pub fn SliceSrtWriter.write_drop_req(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    msg_id: u32,
+    first_seq: u32,
+    last_seq: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 24u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_DROP_REQ, 0u16, msg_id & MSG_NUMBER_MASK, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, first_seq & SEQ_NUMBER_MASK)
+    store_u32_be(mut dst, w.pos + 20u64, last_seq & SEQ_NUMBER_MASK)
+    w.pos = end
+}
+
+/// Encodes a PeerError packet (20 bytes).
+pub fn SliceSrtWriter.write_peer_error(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    error_code: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let end: u64 = slice_reserve(dst.len(), w.pos, 20u64)?
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_PEER_ERROR, 0u16, error_code, timestamp, dest_socket_id)
+    store_u32_be(mut dst, w.pos + 16u64, 0u32)
+    w.pos = end
+}
+
+/// Encodes a standalone `0x7FFF` UserDefined `KMREQ`/`KMRSP` packet (key refresh).
+pub fn SliceSrtWriter.write_user_defined_km(
+    mut w: SliceSrtWriter,
+    mut dst: [u8],
+    timestamp: u32,
+    dest_socket_id: u32,
+    is_response: bool,
+    packet_type: KmPacketType,
+    kk: u8,
+    ke_ki: u32,
+    cipher: CipherType,
+    auth: AuthType,
+    salt: [u8],
+    wrapped_key: [u8],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let key_len: u16 = validate_km_write(kk, cipher, auth, salt, wrapped_key)?
+    let body_len: u64 = KM_HEADER_LEN + salt.len() + wrapped_key.len()
+    let end: u64 = slice_reserve(dst.len(), w.pos, SRT_HEADER_LEN + body_len)?
+    let subtype: u16 = if is_response { SRT_EXT_KMRSP } else { SRT_EXT_KMREQ }
+    write_ctrl_hdr_slice(mut dst, w.pos, CTRL_USER_DEFINED, subtype, 0u32, timestamp, dest_socket_id)
+    write_km_body_slice(mut dst, w.pos + SRT_HEADER_LEN, packet_type, kk, ke_ki, cipher, auth, key_len, salt, wrapped_key)
+    w.pos = end
+}
+
+// ---------------------------------------------------------------------------
+// 2. SrtWriter — Growable Writer Over std.bytes.Bytes
+// ---------------------------------------------------------------------------
+
+/// Growable canonical SRT v1.5 / UDTv4 packet writer backed by `std.bytes.Bytes`.
+pub struct SrtWriter {
+    priv buf: std.bytes.Bytes
+    priv hs_open: bool
+    priv hs_ext_flags_offset: u64
+    priv hs_ext_flags: u16
+}
+
+pub fn SrtWriter.new() -> SrtWriter {
+    SrtWriter {
+        buf: std.bytes.Bytes.new(),
+        hs_open: false,
+        hs_ext_flags_offset: 0u64,
+        hs_ext_flags: 0u16,
+    }
+}
+
+pub fn SrtWriter.with_capacity(cap: u64) -> SrtWriter {
+    SrtWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        hs_open: false,
+        hs_ext_flags_offset: 0u64,
+        hs_ext_flags: 0u16,
+    }
+}
+
+@inline(always)
+pub fn SrtWriter.len(w: SrtWriter) -> u64 {
+    w.buf.len()
+}
+
+pub fn SrtWriter.clear(mut w: SrtWriter) {
+    w.buf.clear()
+    w.hs_open = false
+    w.hs_ext_flags_offset = 0u64
+    w.hs_ext_flags = 0u16
+}
+
+pub fn SrtWriter.finish(move w: SrtWriter) -> Vec<u8> fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    w.buf.into_vec()
+}
+
+/// Appends an SRT/UDTv4 Data Packet (`F = 0`).
+pub fn SrtWriter.write_data_packet(
+    mut w: SrtWriter,
+    hdr: DataHeader,
+    payload: [u8],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let flags_byte: u8 = hdr.position.to_header_mask()
+        | (if hdr.order_flag { 0x20u8 } else { 0u8 })
+        | hdr.key_flag.to_header_mask()
+        | (if hdr.retransmitted_flag { 0x04u8 } else { 0u8 })
+    let w1: u32 = (hdr.message_number & MSG_NUMBER_MASK) | (flags_byte.to_u32() << 24u32)
+    w.buf.push_u32_be(hdr.seq_number & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(w1)
+    w.buf.push_u32_be(hdr.timestamp)
+    w.buf.push_u32_be(hdr.dest_socket_id)
+    w.buf.push_bytes(payload)
+}
+
+/// Appends a UDTv4 Handshake packet (64 bytes).
+pub fn SrtWriter.write_handshake_v4(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    socket_type: SocketType,
+    initial_seq: u32,
+    max_packet_size: u32,
+    max_flow_window_size: u32,
+    shake_type: ShakeType,
+    socket_id: u32,
+    syn_cookie: u32,
+    peer_ip: PeerIp,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_HANDSHAKE, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(UDT_VERSION_4.to_u32())
+    w.buf.push_u16_be(0u16)
+    w.buf.push_u16_be(socket_type.to_raw())
+    w.buf.push_u32_be(initial_seq & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(max_packet_size)
+    w.buf.push_u32_be(max_flow_window_size)
+    w.buf.push_u32_be(shake_type.to_raw().to_u32())
+    w.buf.push_u32_be(socket_id)
+    w.buf.push_u32_be(syn_cookie)
+    push_peer_ip_bytes(mut w.buf, peer_ip)
+}
+
+/// Appends an SRT HSv5 Induction packet (64 bytes, `extension_field = 0x4A17`).
+pub fn SrtWriter.write_handshake_v5_induction(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    key_size: KeySize,
+    initial_seq: u32,
+    max_packet_size: u32,
+    max_flow_window_size: u32,
+    socket_id: u32,
+    syn_cookie: u32,
+    peer_ip: PeerIp,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_HANDSHAKE, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(SRT_VERSION_5.to_u32())
+    w.buf.push_u16_be(key_size.to_encryption_field())
+    w.buf.push_u16_be(SRT_MAGIC_CODE)
+    w.buf.push_u32_be(initial_seq & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(max_packet_size)
+    w.buf.push_u32_be(max_flow_window_size)
+    w.buf.push_u32_be(ShakeType.Induction.to_raw().to_u32())
+    w.buf.push_u32_be(socket_id)
+    w.buf.push_u32_be(syn_cookie)
+    push_peer_ip_bytes(mut w.buf, peer_ip)
+}
+
+/// Begins a non-induction SRT HSv5 handshake frame. Pair with `end_handshake_v5`.
+pub fn SrtWriter.begin_handshake_v5(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    key_size: KeySize,
+    initial_seq: u32,
+    max_packet_size: u32,
+    max_flow_window_size: u32,
+    shake_type: ShakeType,
+    socket_id: u32,
+    syn_cookie: u32,
+    peer_ip: PeerIp,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    if shake_type is .Induction {
+        fail .InvalidWriterInput
+    }
+    let start: u64 = w.buf.len()
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_HANDSHAKE, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(SRT_VERSION_5.to_u32())
+    w.buf.push_u16_be(key_size.to_encryption_field())
+    w.buf.push_u16_be(0u16)
+    w.buf.push_u32_be(initial_seq & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(max_packet_size)
+    w.buf.push_u32_be(max_flow_window_size)
+    w.buf.push_u32_be(shake_type.to_raw().to_u32())
+    w.buf.push_u32_be(socket_id)
+    w.buf.push_u32_be(syn_cookie)
+    push_peer_ip_bytes(mut w.buf, peer_ip)
+    w.hs_open = true
+    w.hs_ext_flags_offset = start + SRT_HEADER_LEN + 6u64
+    w.hs_ext_flags = 0u16
+}
+
+/// Appends an `HSREQ`/`HSRSP` extension inside an open HSv5 handshake.
+pub fn SrtWriter.write_ext_hs(mut w: SrtWriter, is_response: bool, ext: SrtHandshakeExt) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    let ext_type: u16 = if is_response { SRT_EXT_HSRSP } else { SRT_EXT_HSREQ }
+    w.buf.push_u16_be(ext_type)
+    w.buf.push_u16_be(3u16)
+    w.buf.push_u32_be(ext.version.to_u32())
+    w.buf.push_u32_be(ext.flags.bits)
+    w.buf.push_u16_be(ext.recv_tsbpd_delay)
+    w.buf.push_u16_be(ext.send_tsbpd_delay)
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_HSREQ
+}
+
+/// Appends a `KMREQ`/`KMRSP` extension inside an open HSv5 handshake.
+pub fn SrtWriter.write_ext_km(
+    mut w: SrtWriter,
+    is_response: bool,
+    packet_type: KmPacketType,
+    kk: u8,
+    ke_ki: u32,
+    cipher: CipherType,
+    auth: AuthType,
+    salt: [u8],
+    wrapped_key: [u8],
+) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    let key_len: u16 = validate_km_write(kk, cipher, auth, salt, wrapped_key)?
+    let body_len: u64 = KM_HEADER_LEN + salt.len() + wrapped_key.len()
+    let words: u64 = body_len >> 2u64
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    let ext_type: u16 = if is_response { SRT_EXT_KMRSP } else { SRT_EXT_KMREQ }
+    w.buf.push_u16_be(ext_type)
+    w.buf.push_u16_be(words.to_u16())
+    push_km_body_bytes(mut w.buf, packet_type, kk, ke_ki, cipher, auth, key_len, salt, wrapped_key)
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_KMREQ
+}
+
+/// Appends a word-swapped `SID` (`5`) extension inside an open HSv5 handshake.
+pub fn SrtWriter.write_ext_sid(mut w: SrtWriter, sid: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    validate_utf8_no_nul(sid)?
+    let words: u64 = word_swapped_word_count(sid.len())
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_u16_be(SRT_EXT_SID)
+    w.buf.push_u16_be(words.to_u16())
+    let _ = push_word_swapped_str_bytes(mut w.buf, sid)?
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+}
+
+/// Appends a word-swapped `Congestion` (`6`) extension inside an open HSv5 handshake.
+pub fn SrtWriter.write_ext_congestion(mut w: SrtWriter, cong: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    validate_utf8_no_nul(cong)?
+    let words: u64 = word_swapped_word_count(cong.len())
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_u16_be(SRT_EXT_CONGESTION)
+    w.buf.push_u16_be(words.to_u16())
+    let _ = push_word_swapped_str_bytes(mut w.buf, cong)?
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+}
+
+/// Appends a word-swapped `Filter` (`7`) extension inside an open HSv5 handshake.
+pub fn SrtWriter.write_ext_filter(mut w: SrtWriter, filter_text: [u8]) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    validate_utf8_no_nul(filter_text)?
+    let words: u64 = word_swapped_word_count(filter_text.len())
+    if words > 65535u64 {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_u16_be(SRT_EXT_FILTER)
+    w.buf.push_u16_be(words.to_u16())
+    let _ = push_word_swapped_str_bytes(mut w.buf, filter_text)?
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+}
+
+/// Appends a `Group` (`8`) extension inside an open HSv5 handshake.
+pub fn SrtWriter.write_ext_group(mut w: SrtWriter, g: GroupExt) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    w.buf.push_u16_be(SRT_EXT_GROUP)
+    w.buf.push_u16_be(1u16)
+    w.buf.push_byte(g.group_type)
+    w.buf.push_byte(g.flags)
+    w.buf.push_u16_le(g.weight)
+    w.hs_ext_flags = w.hs_ext_flags | HS_EXT_FLAG_CONFIG
+}
+
+/// Closes an open HSv5 handshake frame and backpatches its `extension_field` bitmask.
+pub fn SrtWriter.end_handshake_v5(mut w: SrtWriter) fails { SrtError } {
+    if !w.hs_open {
+        fail .HandshakeNotOpen
+    }
+    w.buf.put_u16_be(w.hs_ext_flags_offset, w.hs_ext_flags)
+    w.hs_open = false
+    w.hs_ext_flags_offset = 0u64
+    w.hs_ext_flags = 0u16
+}
+
+/// Appends a KeepAlive packet (20 bytes).
+pub fn SrtWriter.write_keepalive(mut w: SrtWriter, timestamp: u32, dest_socket_id: u32) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_KEEPALIVE, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(0u32)
+}
+
+/// Appends a Light ACK packet (20 bytes).
+pub fn SrtWriter.write_light_ack(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    last_ack_seq: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_ACK, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(last_ack_seq & SEQ_NUMBER_MASK)
+}
+
+/// Appends a Small ACK packet (32 bytes, `ack_number = 0`).
+pub fn SrtWriter.write_small_ack(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    last_ack_seq: u32,
+    rtt: i32,
+    rtt_var: i32,
+    available_buffer: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_ACK, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(last_ack_seq & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(rtt.to_u32())
+    w.buf.push_u32_be(rtt_var.to_u32())
+    w.buf.push_u32_be(available_buffer)
+}
+
+/// Appends a Full ACK packet (44 bytes, `ack_number != 0`).
+pub fn SrtWriter.write_full_ack(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    ack_number: u32,
+    last_ack_seq: u32,
+    rtt: i32,
+    rtt_var: i32,
+    available_buffer: u32,
+    packets_receiving_rate: u32,
+    estimated_link_capacity: u32,
+    receiving_rate: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    if ack_number == 0u32 {
+        fail .ZeroAckNumber
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_ACK, 0u16, ack_number, timestamp, dest_socket_id)
+    w.buf.push_u32_be(last_ack_seq & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(rtt.to_u32())
+    w.buf.push_u32_be(rtt_var.to_u32())
+    w.buf.push_u32_be(available_buffer)
+    w.buf.push_u32_be(packets_receiving_rate)
+    w.buf.push_u32_be(estimated_link_capacity)
+    w.buf.push_u32_be(receiving_rate)
+}
+
+/// Appends a NAK packet (`Single` + `Range` loss list entries).
+pub fn SrtWriter.write_nak(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    entries: [NakEntry],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let _ = validate_nak_entries(entries)?
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_NAK, 0u16, 0u32, timestamp, dest_socket_id)
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        match entries[i] {
+            .Single { seq } => {
+                w.buf.push_u32_be(seq & SEQ_NUMBER_MASK)
+            }
+            .Range { start, end } => {
+                w.buf.push_u32_be(0x8000_0000u32 | (start & SEQ_NUMBER_MASK))
+                w.buf.push_u32_be(end & SEQ_NUMBER_MASK)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Appends a CongestionWarning packet (20 bytes).
+pub fn SrtWriter.write_congestion_warning(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_CONGESTION_WARNING, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(0u32)
+}
+
+/// Appends a Shutdown packet (20 bytes).
+pub fn SrtWriter.write_shutdown(mut w: SrtWriter, timestamp: u32, dest_socket_id: u32) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_SHUTDOWN, 0u16, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(0u32)
+}
+
+/// Appends an ACKACK (ACK2) packet (20 bytes, rejects `ack_number == 0`).
+pub fn SrtWriter.write_ackack(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    ack_number: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    if ack_number == 0u32 {
+        fail .ZeroAckNumber
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_ACKACK, 0u16, ack_number, timestamp, dest_socket_id)
+    w.buf.push_u32_be(0u32)
+}
+
+/// Appends a DropReq packet (24 bytes).
+pub fn SrtWriter.write_drop_req(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    msg_id: u32,
+    first_seq: u32,
+    last_seq: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_DROP_REQ, 0u16, msg_id & MSG_NUMBER_MASK, timestamp, dest_socket_id)
+    w.buf.push_u32_be(first_seq & SEQ_NUMBER_MASK)
+    w.buf.push_u32_be(last_seq & SEQ_NUMBER_MASK)
+}
+
+/// Appends a PeerError packet (20 bytes).
+pub fn SrtWriter.write_peer_error(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    error_code: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_PEER_ERROR, 0u16, error_code, timestamp, dest_socket_id)
+    w.buf.push_u32_be(0u32)
+}
+
+/// Appends a standalone `0x7FFF` UserDefined `HSREQ`/`HSRSP` packet (28 bytes).
+pub fn SrtWriter.write_user_defined_hs(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    is_response: bool,
+    ext: SrtHandshakeExt,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let subtype: u16 = if is_response { SRT_EXT_HSRSP } else { SRT_EXT_HSREQ }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_USER_DEFINED, subtype, 0u32, timestamp, dest_socket_id)
+    w.buf.push_u32_be(ext.version.to_u32())
+    w.buf.push_u32_be(ext.flags.bits)
+    w.buf.push_u16_be(ext.recv_tsbpd_delay)
+    w.buf.push_u16_be(ext.send_tsbpd_delay)
+}
+
+/// Appends a standalone `0x7FFF` UserDefined `KMREQ`/`KMRSP` packet (key refresh).
+pub fn SrtWriter.write_user_defined_km(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    is_response: bool,
+    packet_type: KmPacketType,
+    kk: u8,
+    ke_ki: u32,
+    cipher: CipherType,
+    auth: AuthType,
+    salt: [u8],
+    wrapped_key: [u8],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    let key_len: u16 = validate_km_write(kk, cipher, auth, salt, wrapped_key)?
+    let subtype: u16 = if is_response { SRT_EXT_KMRSP } else { SRT_EXT_KMREQ }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_USER_DEFINED, subtype, 0u32, timestamp, dest_socket_id)
+    push_km_body_bytes(mut w.buf, packet_type, kk, ke_ki, cipher, auth, key_len, salt, wrapped_key)
+}
+
+/// Appends a standalone `0x7FFF` UserDefined `SID` packet.
+pub fn SrtWriter.write_user_defined_sid(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    sid: [u8],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    validate_utf8_no_nul(sid)?
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_USER_DEFINED, SRT_EXT_SID, 0u32, timestamp, dest_socket_id)
+    let _ = push_word_swapped_str_bytes(mut w.buf, sid)?
+}
+
+/// Appends a standalone `0x7FFF` UserDefined `Congestion` packet.
+pub fn SrtWriter.write_user_defined_congestion(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    cong: [u8],
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    validate_utf8_no_nul(cong)?
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_USER_DEFINED, SRT_EXT_CONGESTION, 0u32, timestamp, dest_socket_id)
+    let _ = push_word_swapped_str_bytes(mut w.buf, cong)?
+}
+
+/// Appends a standalone `0x7FFF` UserDefined `Group` packet.
+pub fn SrtWriter.write_user_defined_group(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+    g: GroupExt,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_USER_DEFINED, SRT_EXT_GROUP, 0u32, timestamp, dest_socket_id)
+    w.buf.push_byte(g.group_type)
+    w.buf.push_byte(g.flags)
+    w.buf.push_u16_le(g.weight)
+}
+
+/// Appends a standalone `0x7FFF` UserDefined `Reject` packet (16 bytes).
+pub fn SrtWriter.write_user_defined_reject(
+    mut w: SrtWriter,
+    timestamp: u32,
+    dest_socket_id: u32,
+) fails { SrtError } {
+    if w.hs_open {
+        fail .HandshakeAlreadyOpen
+    }
+    push_ctrl_hdr_bytes(mut w.buf, CTRL_USER_DEFINED, SRT_EXT_REJECT, 0u32, timestamp, dest_socket_id)
+}

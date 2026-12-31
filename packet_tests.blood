@@ -1,0 +1,279 @@
+/// Unit tests for SRT / UDTv4 Data Packets, header bitfields, AES-GCM AAD,
+/// modular 31-bit/26-bit sequence/message arithmetic, word-swapped UTF-8 strings,
+/// and truncation/corruption guards.
+namespace srt_wire
+
+test "data_packet_all_positions_and_flags_roundtrip" {
+    let positions: [PacketPosition; 4] = [.Middle, .Last, .First, .Single]
+    let keys: [KeyFlag; 3] = [.Unencrypted, .Even, .Odd]
+
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        let ki: u64 = 0u64
+        while ki < 3u64 {
+            let order: bool = (pi & 1u64) == 1u64
+            let rexmit: bool = (ki & 1u64) == 1u64
+            let seq: u32 = 0x7FFF_FF00u32 + pi.to_u32() * 17u32 + ki.to_u32()
+            let msg: u32 = 0x03FF_FF00u32 + pi.to_u32() * 13u32 + ki.to_u32()
+            let ts: u32 = 0xDEAD_BEEFu32 ^ (pi.to_u32() << 8u32)
+            let sock: u32 = 0x1234_5678u32 + ki.to_u32()
+            let payload: [u8; 7] = [0x47u8, 0x40u8, 0x00u8, 0x10u8, 0xAAu8, 0x55u8, 0xFFu8]
+
+            let hdr: DataHeader = DataHeader {
+                seq_number: seq,
+                position: positions[pi],
+                order_flag: order,
+                key_flag: keys[ki],
+                retransmitted_flag: rexmit,
+                message_number: msg,
+                timestamp: ts,
+                dest_socket_id: sock,
+            }
+
+            // Round-trip through SrtWriter
+            let w: SrtWriter = SrtWriter.new()
+            w.write_data_packet(hdr, payload)?
+            let wire: Vec<u8> = w.finish()?
+            assert wire.len() == 23u64
+            assert is_data_packet(wire.view_of())
+            assert !is_control_packet(wire.view_of())
+
+            // Round-trip through SliceSrtWriter into fixed array
+            let buf: [u8; 32] = [0u8; 32]
+            let sw: SliceSrtWriter = SliceSrtWriter.new()
+            sw.write_data_packet(mut buf, hdr, payload)?
+            assert sw.written_len() == 23u64
+            assert slice_eq(wire.view_of(), buf[0u64..23u64])
+
+            // Parse via top-level parse_packet
+            let pkt: PacketView = parse_packet(wire.view_of())?
+            assert pkt.is_data()
+            assert !pkt.is_control()
+            assert pkt.timestamp() == ts
+            assert pkt.dest_socket_id() == sock
+            match pkt {
+                .Data(d) => {
+                    assert d.seq_number == (seq & SEQ_NUMBER_MASK)
+                    assert d.position == positions[pi]
+                    assert d.order_flag == order
+                    assert d.key_flag == keys[ki]
+                    assert d.retransmitted_flag == rexmit
+                    assert d.message_number == (msg & MSG_NUMBER_MASK)
+                    assert d.timestamp == ts
+                    assert d.dest_socket_id == sock
+                    assert slice_eq(d.payload, payload)
+                    assert d.wire_len() == 23u64
+                    assert d.udp_wire_size() == 51u64
+                    assert d.header() == hdr
+                }
+                .Control(_) => assert false,
+            }
+
+            ki += 1u64
+        }
+        pi += 1u64
+    }
+}
+
+test "data_packet_empty_payload_and_bit_layout" {
+    // Sequence = 0x7FFF_FFFF, Single (11), Order=1, Even (01), Retransmitted=1, Msg=0x03FF_FFFF
+    // Byte 4 = 0b11_1_01_1_11 = 0xEF
+    let hdr: DataHeader = DataHeader {
+        seq_number: SEQ_NUMBER_MASK,
+        position: .Single,
+        order_flag: true,
+        key_flag: .Even,
+        retransmitted_flag: true,
+        message_number: MSG_NUMBER_MASK,
+        timestamp: 0x0102_0304u32,
+        dest_socket_id: 0xA0B0_C0D0u32,
+    }
+    let w: SrtWriter = SrtWriter.new()
+    w.write_data_packet(hdr, [])?
+    let raw: Vec<u8> = w.finish()?
+    assert raw.len() == 16u64
+    assert raw[0u64] == 0x7Fu8
+    assert raw[1u64] == 0xFFu8
+    assert raw[2u64] == 0xFFu8
+    assert raw[3u64] == 0xFFu8
+    assert raw[4u64] == 0xEFu8
+    assert raw[5u64] == 0xFFu8
+    assert raw[6u64] == 0xFFu8
+    assert raw[7u64] == 0xFFu8
+
+    let d: DataPacketView = DataPacketView.parse(raw.view_of())?
+    assert d.payload.len() == 0u64
+    assert d.seq_number == SEQ_NUMBER_MASK
+    assert d.message_number == MSG_NUMBER_MASK
+
+    // AES-GCM AAD must clear the retransmitted bit (bit 2 of byte 4 -> 0xEF & ~0x04 = 0xEB)
+    let aad: [u8; 16] = d.aad()
+    assert aad[4u64] == 0xEBu8
+    assert slice_eq(aad[0u64..4u64], raw.view_of()[0u64..4u64])
+    assert slice_eq(aad[5u64..16u64], raw.view_of()[5u64..16u64])
+}
+
+test "data_packet_rejects_reserved_key_flag_and_truncation" {
+    // Truncated buffers 0..15 bytes
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let short_buf: Vec<u8> = Vec.with_capacity<u8>(i)
+        let j: u64 = 0u64
+        while j < i {
+            short_buf.push(0u8)
+            j += 1u64
+        }
+        let ok: bool = true
+        let _ = parse_packet(short_buf.view_of()) catch {
+            SrtError.Truncated { needed, available } => {
+                assert needed == 16u64
+                assert available == i
+                ok = false
+                .Data(DataPacketView {
+                    seq_number: 0u32, position: .Middle, order_flag: false,
+                    key_flag: .Unencrypted, retransmitted_flag: false,
+                    message_number: 0u32, timestamp: 0u32, dest_socket_id: 0u32, payload: [],
+                })
+            }
+            _ => {
+                assert false
+                .Data(DataPacketView {
+                    seq_number: 0u32, position: .Middle, order_flag: false,
+                    key_flag: .Unencrypted, retransmitted_flag: false,
+                    message_number: 0u32, timestamp: 0u32, dest_socket_id: 0u32, payload: [],
+                })
+            }
+        }
+        assert !ok
+        i += 1u64
+    }
+
+    // Key flag 0b11 in byte 4 (0x18) is invalid
+    let bad_key: [u8; 16] = [
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0xD8u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x10u8,
+        0x00u8, 0x00u8, 0x00u8, 0x20u8,
+    ]
+    let rejected: bool = false
+    let _ = parse_packet(bad_key) catch {
+        SrtError.InvalidKeyFlag { raw } => {
+            assert raw == 3u8
+            rejected = true
+            .Data(DataPacketView {
+                seq_number: 0u32, position: .Middle, order_flag: false,
+                key_flag: .Unencrypted, retransmitted_flag: false,
+                message_number: 0u32, timestamp: 0u32, dest_socket_id: 0u32, payload: [],
+            })
+        }
+        _ => {
+            assert false
+            .Data(DataPacketView {
+                seq_number: 0u32, position: .Middle, order_flag: false,
+                key_flag: .Unencrypted, retransmitted_flag: false,
+                message_number: 0u32, timestamp: 0u32, dest_socket_id: 0u32, payload: [],
+            })
+        }
+    }
+    assert rejected
+}
+
+test "modular_seq_and_msg_arithmetic" {
+    assert seq_add(SEQ_NUMBER_MAX - 1u32, 1u32) == 0u32
+    assert seq_add(SEQ_NUMBER_MAX - 1u32, 4u32) == 3u32
+    assert seq_sub(0u32, 1u32) == SEQ_NUMBER_MAX - 1u32
+    assert seq_sub(4u32, 10u32) == SEQ_NUMBER_MAX - 6u32
+    assert seq_diff(2u32, SEQ_NUMBER_MAX - 1u32) == 3u32
+    assert seq_diff(5u32, 5u32) == 0u32
+
+    // Circular comparison across wrap
+    assert seq_cmp(SEQ_NUMBER_MAX - 5u32, 3u32) == -1i32
+    assert seq_cmp(3u32, SEQ_NUMBER_MAX - 5u32) == 1i32
+    assert seq_cmp(42u32, 42u32) == 0i32
+
+    // Antipode tie-break (matching srt-protocol antisymmetry)
+    assert seq_cmp(0u32, SEQ_NUMBER_MAX_DIFF) == -1i32
+    assert seq_cmp(SEQ_NUMBER_MAX_DIFF, 0u32) == 1i32
+
+    // 26-bit message number wrap
+    assert msg_add(MSG_NUMBER_MAX - 1u32, 2u32) == 1u32
+    assert msg_diff(1u32, MSG_NUMBER_MAX - 1u32) == 2u32
+}
+
+test "word_swapped_string_lengths_and_validation" {
+    // Test empty, 1, 2, 3, 4, 9, 10, and multi-byte UTF-8 strings
+    let samples: [str; 8] = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "#!::u=hex",
+        "abcdefghij",
+        "#!::r=live/cam1,m=publish",
+    ]
+    let si: u64 = 0u64
+    while si < 8u64 {
+        let s: str = samples[si]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let written: u64 = push_word_swapped_str_bytes(mut buf, s)?
+        assert (written & 3u64) == 0u64
+        let raw: Vec<u8> = buf.into_vec()
+        let view: WordSwappedStrView = parse_word_swapped_str(raw.view_of())?
+        assert view.eq_str(s)
+        let decoded: str = view.to_string()?
+        assert decoded == s
+
+        // Slice encoder must produce byte-identical wire representation
+        let sbuf: [u8; 64] = [0u8; 64]
+        let sw: u64 = write_word_swapped_str_slice(mut sbuf, 0u64, s)?
+        assert sw == written
+        assert slice_eq(raw.view_of(), sbuf[0u64..sw])
+        si += 1u64
+    }
+
+    // Embedded NUL in a word-swapped string must fail with NullCharInString
+    let nul_word: [u8; 4] = [0x41u8, 0x41u8, 0x00u8, 0x41u8]
+    let got_nul: bool = false
+    let _ = parse_word_swapped_str(nul_word) catch {
+        SrtError.NullCharInString => {
+            got_nul = true
+            WordSwappedStrView { raw: [], decoded_len: 0u64 }
+        }
+        _ => {
+            assert false
+            WordSwappedStrView { raw: [], decoded_len: 0u64 }
+        }
+    }
+    assert got_nul
+
+    // Invalid UTF-8 (0xFF byte) must fail with InvalidUtf8
+    let bad_utf8: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0xFFu8]
+    let got_utf8: bool = false
+    let _ = parse_word_swapped_str(bad_utf8) catch {
+        SrtError.InvalidUtf8 => {
+            got_utf8 = true
+            WordSwappedStrView { raw: [], decoded_len: 0u64 }
+        }
+        _ => {
+            assert false
+            WordSwappedStrView { raw: [], decoded_len: 0u64 }
+        }
+    }
+    assert got_utf8
+
+    // Misaligned length (3 bytes) must fail with Truncated
+    let misalign: [u8; 3] = [0x61u8, 0x62u8, 0x63u8]
+    let got_trunc: bool = false
+    let _ = parse_word_swapped_str(misalign) catch {
+        SrtError.Truncated { .. } => {
+            got_trunc = true
+            WordSwappedStrView { raw: [], decoded_len: 0u64 }
+        }
+        _ => {
+            assert false
+            WordSwappedStrView { raw: [], decoded_len: 0u64 }
+        }
+    }
+    assert got_trunc
+}
