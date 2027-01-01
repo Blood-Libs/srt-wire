@@ -1,8 +1,18 @@
 # `srt_wire` — Pure Blood Zero-Alloc Haivision SRT v1.5 & UDTv4 Binary Wire Protocol Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/srt-wire@v0.1.0 --name srt_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/srt-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/srt-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/srt-wire@v0.1.0 --name srt_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/srt-wire/](https://blood-libs.github.io/srt-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Media, Audio & Layout
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.185 ms | 0.202 ms | **Blood 1.09× faster** |
+| WASM32 `Oz` gz | 4.5 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 150.6 KiB / 1848 KiB | 354.6 KiB / 2136 KiB | -58% ELF |
+| LLVM Tests | 22/22 passed (1.57s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation binary wire codec for **Haivision SRT (Secure Reliable Transport v1.5)**
 and **UDTv4** (`draft-gg-udt-03`, `draft-sharabayko-srt-01`) in pure **Blood `v0.0.26`**, inspired by
