@@ -1,0 +1,25 @@
+# srt-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Haivision SRT v1.5 & UDTv4 low-latency video transport wire codec: Data/Control packets, Handshake v5 HSREQ/KMREQ/SID, ACK/NAK & SliceSrtWriter
+
+- Version: v0.1.0
+- Package name: srt_wire
+- Install: `blood pkg add github:Blood-Libs/srt-wire@v0.1.0 --name srt_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/srt-wire
+- Docs: https://blood-libs.github.io/srt-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.185 ms vs Rust 0.202 ms (1.09x Rust/Blood)
+- WASM32: Blood 0.187 ms (Rust N/A freestanding)
+- Native ELF: Blood 150.6 KiB vs Rust 354.6 KiB (-58%)
+- Peak RSS: Blood 1848 KiB vs Rust 2136 KiB (-13%)
+
+## Modules (4 source files, 5180 LOC, 34 pub fn)
+- `control.blood` (1164 LOC, 7 pub fn, 112 pub types)
+- `error.blood` (514 LOC, 20 pub fn, 8 pub types)
+- `packet.blood` (290 LOC, 4 pub fn, 8 pub types)
+- `writer.blood` (1399 LOC, 3 pub fn, 2 pub types)
